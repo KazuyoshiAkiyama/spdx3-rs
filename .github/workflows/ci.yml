@@ -22,10 +22,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
-      - run: cargo +stable fmt --check
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable fmt --all --check
       - run: cargo +stable clippy --all-targets --locked -- -D warnings
       - run: cargo +stable test --locked
+
+  wasm:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        features: ["", "-C target-feature=+simd128"]
+    env:
+      RUSTFLAGS: ${{ matrix.features }}
+      # Without the option, calls of Node.js 22 into WASI end the process after the memory of a program has grown.
+      CARGO_TARGET_WASM32_WASIP1_RUNNER: node --no-turbo-fast-api-calls tests/wasi.mjs
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --target wasm32-wasip1,wasm32-unknown-unknown
+      - run: cargo +stable test --locked --target wasm32-wasip1
       - run: cargo +stable build --locked --target wasm32-unknown-unknown
 
   minimum-rust:
