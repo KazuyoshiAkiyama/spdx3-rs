@@ -569,11 +569,8 @@ fn an_edit_cannot_nest_deeper_than_the_reader_allows() {
         edit(&mut change, node, &nested(most + 1));
         assert!(matches!(
             document.apply(change),
-            Err(EditError::Json {
-                error: ReadError::TooLarge {
-                    limit: Limit::Depth,
-                    ..
-                },
+            Err(EditError::TooLarge {
+                limit: Limit::Depth,
                 ..
             })
         ));
@@ -649,10 +646,9 @@ fn the_strings_of_all_changes_count_against_the_limit_of_bytes() {
     ] {
         match document.apply(Change::new().set(node, key, json).clone()) {
             Ok(_) => assert!(fits, "{json}"),
-            Err(EditError::Json { error, .. }) => {
+            Err(EditError::TooLarge { limit, .. }) => {
                 assert!(!fits, "{json}");
-                let (limit, offset) = (Limit::TextBytes, 0);
-                assert_eq!(error, ReadError::TooLarge { limit, offset });
+                assert_eq!(limit, Limit::TextBytes);
             }
             Err(error) => panic!("{error}"),
         }
@@ -943,26 +939,26 @@ fn a_change_refuses_what_is_past_a_limit() {
         |change, at, json| _ = change.set(at, "a", json),
         |change, at, json| _ = change.insert(at, "a", json),
     ];
-    for ((limit, _, most), (_, before, more)) in limited(0).into_iter().zip(limited(1)) {
-        let mut edits: Vec<_> = whole.map(|edit| (edit, &most[..], &more[..], 0)).into();
+    for ((expected, _, most), (.., more)) in limited(0).into_iter().zip(limited(1)) {
+        let mut edits: Vec<_> = whole.map(|edit| (edit, &most[..], &more[..])).into();
         if let (Some(most), Some(more)) =
             (most.strip_prefix(r#"{"a":"#), more.strip_prefix(r#"{"a":"#))
         {
-            let edit = |edit| (edit, &most[..most.len() - 1], &more[..more.len() - 1], 5);
+            let edit = |edit| (edit, &most[..most.len() - 1], &more[..more.len() - 1]);
             edits.push(edit(value[0]));
-            if limit != Limit::Depth {
+            if expected != Limit::Depth {
                 edits.push(edit(value[1]));
             }
         }
-        for (edit, most, more, cut) in edits {
+        for (edit, most, more) in edits {
             let mut document = graph(&["{}"]);
             let node = document.nth(0).unwrap().at();
             let mut change = Change::new();
             edit(&mut change, node, more);
-            let Err(EditError::Json { error, .. }) = document.apply(change) else {
-                panic!("{limit:?}");
+            let Err(EditError::TooLarge { limit, .. }) = document.apply(change) else {
+                panic!("{expected:?}");
             };
-            assert_eq!(error, past(limit, before.len() - cut));
+            assert_eq!(limit, expected);
             assert_eq!(source(&document), r#"{"@graph":[{}]}"#);
             let mut change = Change::new();
             edit(&mut change, node, most);

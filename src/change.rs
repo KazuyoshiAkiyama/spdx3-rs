@@ -161,7 +161,7 @@ pub enum EditError {
         /// What is wrong with the JSON.
         error: ReadError,
     },
-    /// The document would be past a limit. A limit that the JSON of an operation itself is past is an [`EditError::Json`].
+    /// The JSON of an operation is past a limit, or the document would be.
     TooLarge {
         /// The number of the operation in the change, from 0 on.
         operation: usize,
@@ -580,7 +580,10 @@ enum Refusal {
 
 impl From<ReadError> for Refusal {
     fn from(error: ReadError) -> Refusal {
-        Refusal::Json(error)
+        match error {
+            ReadError::TooLarge { limit, .. } => Refusal::TooLarge(limit),
+            error => Refusal::Json(error),
+        }
     }
 }
 
