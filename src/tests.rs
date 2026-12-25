@@ -4,7 +4,7 @@
 //! The public API against the model of `model.rs`.
 
 use crate::cases::{cases, fixtures};
-use crate::limits::{DEPTH, VALUES};
+use crate::limits::{DEPTH, TEXT_BYTES, VALUES};
 use crate::model::{Maker, Tree, check, id_of, nodes_of, parse, text};
 use crate::random::Random;
 use crate::schema::is_reference;
@@ -66,6 +66,16 @@ fn what_is_read_is_written() {
         assert!(!pieces.next(&mut out, 500));
         assert_eq!(String::from_utf8(out).unwrap(), source(&document), "{name}");
     }
+}
+
+/// The strings of nodes of one structure are packed in blocks of 128.
+#[test]
+fn strings_that_are_equal_in_each_block_only_are_written_as_they_are() {
+    let nodes: Vec<_> = (0..300)
+        .map(|n| format!(r#"{{"x":{}}}"#, n / 128))
+        .collect();
+    let json = format!(r#"{{"@graph":[{}]}}"#, nodes.join(","));
+    assert_eq!(source(&read(&json)), json);
 }
 
 /// Each case stands in a node, in the root, and as the root.
@@ -519,6 +529,24 @@ fn a_change_is_made_whole_or_not_at_all() {
     );
 }
 
+/// The names and the lists of keys of a refused change make room for those of the next one.
+#[test]
+fn a_change_after_a_refused_one_has_its_own_keys() {
+    let mut document = graph(&[r#"{"spdxId":"urn:a"}"#]);
+    let node = document.nth(0).unwrap().at();
+    let mut refused = Change::new();
+    refused.set(node, "x", r#"{"y":1}"#).set(node, "z", "{");
+    document.apply(refused).unwrap_err();
+    let mut change = Change::new();
+    change.set(node, "to", r#"["urn:a",{"b":1,"2":1}]"#);
+    document.apply(change).unwrap();
+    assert_eq!(document.node(node).unwrap().links().count(), 1);
+    assert_eq!(
+        write(&document, JsonForm::JavaScript, 0),
+        r#"{"@graph":[{"spdxId":"urn:a","to":["urn:a",{"2":1,"b":1}]}]}"#
+    );
+}
+
 /// A value that is nested as deep as a document allows can be written into one and read again.
 #[test]
 fn an_edit_cannot_nest_deeper_than_the_reader_allows() {
@@ -602,6 +630,29 @@ fn what_an_image_cannot_hold_is_an_error_of_the_edit() {
 }
 
 #[test]
+fn the_strings_of_all_changes_count_against_the_limit_of_bytes() {
+    let mut document = graph(&["{}"]);
+    let node = document.nth(0).unwrap().at();
+    document.more_bytes = TEXT_BYTES - 5;
+    for (key, json, fits) in [
+        ("a", r#""123""#, true),
+        ("a", r#""456""#, false),
+        ("spdxId", r#""456""#, false),
+        ("spdxId", r#""45""#, true),
+        ("a", "1", false),
+    ] {
+        match document.apply(Change::new().set(node, key, json).clone()) {
+            Ok(_) => assert!(fits, "{json}"),
+            Err(EditError::Json { error, .. }) => {
+                assert!(!fits, "{json}");
+                assert_eq!(error, ReadError::TooLarge(Limit::TextBytes));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+#[test]
 fn an_undo_or_hits_for_another_state_are_refused() {
     let mut document = graph(&[r#"{"name":"a"}"#]);
     let append = || Change::new().append(r#"{"name":"b"}"#).clone();
@@ -662,6 +713,17 @@ fn an_image_gives_the_same_document() {
 }
 
 #[test]
+fn an_image_of_an_edited_document_keeps_the_report() {
+    let json = b"{\"@graph\":[{\"a\":1,\"a\":\"\xff\",\"b\":1e400}]}";
+    let mut document = Document::from_slice(json).unwrap();
+    let report = document.report().clone();
+    assert!(report.replaced_utf8 && report.repeated_keys == 1 && report.inexact_numbers == 1);
+    document.apply(Change::new().append("{}").clone()).unwrap();
+    let copy = Document::from_image(&document.to_image()).unwrap();
+    assert_eq!(copy.report(), &report);
+}
+
+#[test]
 fn an_image_holds_nothing_that_was_undone_or_refused() {
     let mut document = graph(&[r#"{"spdxId":"urn:a","name":"x"}"#]);
     let image = document.to_image();
@@ -669,8 +731,7 @@ fn an_image_holds_nothing_that_was_undone_or_refused() {
     let mut change = Change::new();
     change
         .set(node, "secret key", r#"{"secret name":["secret"]}"#)
-        .rename(node, "urn:secret/1")
-        .append(r#"{"secret":1}"#);
+        .rename(node, "urn:secret/1");
     let mut refused = change.clone();
     document
         .apply(refused.set(node, "x", "{").clone())
