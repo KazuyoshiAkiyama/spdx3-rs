@@ -11,3 +11,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/KazuyoshiAkiyama/spdx3-rs"
 publish = false
 include = ["src/**", "LICENSES/**", "!LICENSES/CC0-1.0.txt", "README.md", "REUSE.toml"]
+
+# Without it, the tests take 20 times as long. Overflow is still checked.
+[profile.test]
+opt-level = 1
