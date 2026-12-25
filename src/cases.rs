@@ -35,9 +35,10 @@ pub fn cases() -> Vec<Case> {
         .collect()
 }
 
-/// Each fixture with its name.
+/// Each fixture with its path below `tests/fixtures`.
 pub fn fixtures() -> Vec<(String, Vec<u8>)> {
-    let mut folders = vec![tests().join("fixtures")];
+    let root = tests().join("fixtures");
+    let mut folders = vec![root.clone()];
     let mut files = Vec::new();
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(folder).unwrap() {
@@ -45,10 +46,28 @@ pub fn fixtures() -> Vec<(String, Vec<u8>)> {
             if path.is_dir() {
                 folders.push(path);
             } else if !path.ends_with("SOURCES.md") {
-                files.push((path.display().to_string(), std::fs::read(&path).unwrap()));
+                let parts = path.strip_prefix(&root).unwrap().iter();
+                let parts: Vec<_> = parts.map(|part| part.to_str().unwrap()).collect();
+                files.push((parts.join("/"), std::fs::read(&path).unwrap()));
             }
         }
     }
-    assert!(files.len() > 30);
+    files.sort();
     files
+}
+
+/// A file without a source could have any license, and `reuse lint` skips `*.spdx.json`.
+#[test]
+fn each_fixture_is_in_the_list_of_sources() {
+    let sources = std::fs::read_to_string(tests().join("fixtures/SOURCES.md")).unwrap();
+    let mut listed: Vec<_> = sources
+        .lines()
+        .filter_map(|line| Some(line.strip_prefix("| `")?.split_once('`')?.0))
+        .filter(|name| !name.starts_with("../"))
+        .collect();
+    listed.sort();
+    let fixtures = fixtures();
+    let found: Vec<_> = fixtures.iter().map(|(name, _)| name).collect();
+    assert!(found.len() > 30);
+    assert_eq!(found, listed);
 }
