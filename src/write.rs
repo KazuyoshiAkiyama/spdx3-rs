@@ -232,8 +232,7 @@ impl Document {
             return Vec::new();
         };
         let (root, top) = (&root.document, root.document.base.groups[0]);
-        let key = root.keys.find("@graph");
-        let graph = key.and_then(|key| root.member(top, key));
+        let graph = root.named(top, "@graph");
         let mut inside = out.len();
         root.walk(top, options, 0, out, &mut |out, leaf| {
             root.write_leaf(leaf, options.form, out);

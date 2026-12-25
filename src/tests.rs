@@ -1027,6 +1027,19 @@ fn a_change_refuses_a_document_past_a_limit() {
     assert!(error.unwrap_err().to_string().contains("256 properties"));
 }
 
+#[test]
+fn to_unset_what_is_not_there_is_never_past_a_limit() {
+    let mut document = graph(&[names(NAMES), "{}".into()]);
+    let json = source(&document);
+    for key in ["a", "new", &"x".repeat(NAME_BYTES + 1)] {
+        let node = NodeId::from(1);
+        document
+            .apply(Change::new().unset(node, key).clone())
+            .unwrap();
+        assert_eq!(source(&document), json);
+    }
+}
+
 /// Each image is changed so that it has one more of something. Below the limit that gives a document, and at the limit an error.
 #[test]
 fn an_image_cannot_get_past_a_limit() {

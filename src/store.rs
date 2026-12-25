@@ -409,11 +409,7 @@ impl Document {
 
     /// Whether an object can stand as the root without a `@graph`.
     pub(crate) fn can_be_root(&self, top: Spot) -> bool {
-        let has = |name| {
-            let key = self.keys.find(name);
-            key.is_some_and(|key| self.member(top, key).is_some())
-        };
-        has("type") && !has("@graph")
+        self.named(top, "type").is_some() && self.named(top, "@graph").is_none()
     }
 
     /// The number of nodes.
@@ -625,6 +621,11 @@ impl Document {
         self.children(object)
             .find(|&(other, _)| other == key)
             .map(|(_, value)| value)
+    }
+
+    /// The value under a name in an object.
+    pub(crate) fn named(&self, object: Spot, name: &str) -> Option<Spot> {
+        self.member(object, self.keys.find(name)?)
     }
 
     /// Where the id of an object is: under `spdxId`, else under `@id`.

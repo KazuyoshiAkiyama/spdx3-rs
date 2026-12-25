@@ -417,11 +417,12 @@ impl Document {
                 let value = self.value_of(&key, &json, depth)?;
                 self.with_member(top, &key, Some(value))?
             }
+            // So a name that is not there needs no room.
+            Edit::Unset(key) if self.named(top, &key).is_none() => return Ok(()),
             Edit::Unset(key) => self.with_member(top, &key, None)?,
             Edit::Insert(key, json) => {
                 let last = self.value_of(&key, &json, depth + 1)?;
-                let before = self.keys.find(&key).and_then(|key| self.member(top, key));
-                let before = match before {
+                let before = match self.named(top, &key) {
                     Some(value) => {
                         if kind(self.word(value)) == OBJECT {
                             self.check_depth(value, depth + 1)?;
