@@ -4,6 +4,7 @@
 //! The tables of a document as bytes, which are faster to read than JSON.
 
 use std::fmt;
+use std::sync::OnceLock;
 
 use crate::build::{Keys, keys_of};
 use crate::column::{Bits, Column, Packer, unfold};
@@ -471,6 +472,7 @@ impl Document {
             tails,
             prefix_of,
             prefixes,
+            plain_ids: OnceLock::new(),
         };
         let mut document = Document::from_base(base, keys, pattern, cells as usize);
         if root.count == 1 {

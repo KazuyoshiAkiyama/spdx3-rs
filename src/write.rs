@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Kazuyoshi Akiyama
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Writes events as JSON.
+//! Writes values as JSON.
 
+use std::collections::BTreeMap;
 use std::io;
 
 use crate::block;
 use crate::number;
-use crate::read::Event;
-use crate::store::Document;
+use crate::store::*;
 
 /// How numbers and the order of keys are written.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -62,43 +62,101 @@ impl WriteOptions {
 
 /// Where the writing of a document stands.
 struct Progress {
-    writer: Writer,
+    options: WriteOptions,
     /// The place in `@graph` of the next node, and past the last one when all is written.
     position: usize,
+    /// The root from the end of its `@graph` on.
+    behind: Vec<u8>,
+    /// The place of a pattern -> its template.
+    templates: BTreeMap<u32, Template>,
 }
 
 impl Progress {
     fn new(options: &WriteOptions) -> Progress {
         Progress {
-            writer: Writer::new(options.form, options.indent),
+            options: options.clone(),
             position: 0,
+            behind: Vec::new(),
+            templates: BTreeMap::new(),
         }
     }
 
     /// Appends at least one node to `out`, and more until there are `about` new bytes. False if nothing was left.
     fn next(&mut self, document: &Document, out: &mut Vec<u8>, about: usize) -> bool {
-        let Progress { writer, position } = self;
-        if *position > document.len() {
+        if self.position > document.len() {
             return false;
         }
-        std::mem::swap(&mut writer.out, out);
-        let end = writer.out.len().saturating_add(about);
-        if *position == 0 {
-            document.write_root(writer, false);
+        let options = &self.options;
+        let end = out.len().saturating_add(about);
+        if self.position == 0 {
+            self.behind = document.write_root(options, out);
         }
-        while let Some(node) = document.nth(*position) {
-            document.events(node.top(), writer.form, &mut |event| writer.event(event));
-            *position += 1;
-            if writer.out.len() >= end {
+        let depth = document.node_depth();
+        while let Some(node) = document.nth(self.position) {
+            if depth > 0 {
+                if self.position > 0 {
+                    out.push(b',');
+                }
+                new_line(out, options.indent, depth);
+            }
+            let top = node.top();
+            if top.rows > 1 {
+                let template = self.templates.entry(top.slot);
+                template
+                    .or_insert_with(|| {
+                        let group = document.base.places.group(node.at().0 as usize);
+                        Template::new(document, group, options, depth)
+                    })
+                    .fill(document, top, options.form, out);
+            } else {
+                document.write_value(top, options, depth, out);
+            }
+            self.position += 1;
+            if out.len() >= end {
                 break;
             }
         }
-        if *position == document.len() {
-            document.write_root(writer, true);
-            *position += 1;
+        if self.position == document.len() {
+            if depth > 0 && self.position > 0 {
+                new_line(out, options.indent, 1);
+            }
+            out.append(&mut self.behind);
+            self.position += 1;
         }
-        std::mem::swap(&mut writer.out, out);
         true
+    }
+}
+
+/// The JSON of the nodes of a group without the strings and numbers in which they differ.
+struct Template {
+    bytes: Vec<u8>,
+    /// For each such string or number, where it belongs in `bytes`, and its place in the pattern.
+    leaves: Vec<(usize, u32)>,
+}
+
+impl Template {
+    fn new(document: &Document, group: usize, options: &WriteOptions, depth: usize) -> Template {
+        let top = document.base.groups[group];
+        let (mut bytes, mut leaves) = (Vec::new(), Vec::new());
+        document.walk(top, options, depth, &mut bytes, |bytes, leaf| {
+            if document.is_equal_in_group(leaf) {
+                document.write_leaf(leaf, options.form, bytes);
+            } else {
+                leaves.push((bytes.len(), leaf.slot));
+            }
+        });
+        Template { bytes, leaves }
+    }
+
+    /// Appends the JSON of a node of the group.
+    fn fill(&self, document: &Document, top: Spot, form: JsonForm, out: &mut Vec<u8>) {
+        let mut copied = 0;
+        for &(end, slot) in &self.leaves {
+            out.extend_from_slice(&self.bytes[copied..end]);
+            copied = end;
+            document.write_leaf(Spot { slot, ..top }, form, out);
+        }
+        out.extend_from_slice(&self.bytes[copied..]);
     }
 }
 
@@ -152,110 +210,140 @@ impl Document {
         Ok(())
     }
 
-    /// Writes the part of the root before its nodes, or the part behind them.
-    fn write_root(&self, writer: &mut Writer, behind: bool) {
-        let Some(root) = &self.root else { return };
-        let (mut depth, mut at_graph, mut is_behind) = (0, false, false);
-        for node in root.document.nodes() {
-            root.document.events(node.top(), writer.form, &mut |event| {
-                let starts_nodes = at_graph && event == Event::StartArray;
-                at_graph = depth == 1 && event == Event::Key(b"@graph");
-                match event {
-                    Event::StartObject | Event::StartArray => depth += 1,
-                    Event::EndObject | Event::EndArray => depth -= 1,
-                    _ => {}
-                }
-                if is_behind == behind {
-                    writer.event(event);
-                }
-                is_behind |= starts_nodes;
-            });
-        }
-    }
-}
-
-/// Writes one JSON value. The caller puts the keys of an object into the order of `key_order`.
-pub struct Writer {
-    /// The caller may take the bytes at any time.
-    pub out: Vec<u8>,
-    form: JsonForm,
-    /// Spaces for each level. With 0 the text has no white space. With more, deep nesting can make it 2,000 times as long as the input.
-    indent: u8,
-    depth: usize,
-    /// What stands before the next value or key.
-    before: Before,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Before {
-    /// The start of the text, or a key.
-    Nothing,
-    OpenBracket,
-    Value,
-}
-
-impl Writer {
-    pub fn new(form: JsonForm, indent: u8) -> Writer {
-        Writer {
-            out: Vec::new(),
-            form,
-            indent,
-            depth: 0,
-            before: Before::Nothing,
-        }
+    /// Appends the root up to the inside of its `@graph`, and gives the rest.
+    fn write_root(&self, options: &WriteOptions, out: &mut Vec<u8>) -> Vec<u8> {
+        let Some(root) = &self.root else {
+            return Vec::new();
+        };
+        let (root, top) = (&root.document, root.document.base.groups[0]);
+        let key = root.keys.find("@graph");
+        let graph = key.and_then(|key| root.member(top, key));
+        let mut inside = out.len();
+        root.walk(top, options, 0, out, |out, leaf| {
+            root.write_leaf(leaf, options.form, out);
+            if graph.is_some_and(|graph| graph.slot == leaf.slot) {
+                inside = out.len() - 1;
+            }
+        });
+        out.split_off(inside)
     }
 
-    pub fn event(&mut self, event: Event<'_>) {
-        if let Event::EndObject | Event::EndArray = event {
-            self.depth -= 1;
-            if self.before == Before::Value {
-                self.new_line();
-            }
-        } else {
-            if self.before == Before::Value {
-                self.out.push(b',');
-            }
-            if self.before != Before::Nothing {
-                self.new_line();
-            }
-        }
-        self.before = Before::Value;
-        match event {
-            Event::StartObject => self.open(b'{'),
-            Event::StartArray => self.open(b'['),
-            Event::EndObject => self.out.push(b'}'),
-            Event::EndArray => self.out.push(b']'),
-            Event::Key(key) => {
-                write_string(&mut self.out, key, b"");
-                self.out.push(b':');
-                if self.indent > 0 {
-                    self.out.push(b' ');
+    /// Appends the JSON of a value that stands inside `depth` objects and arrays.
+    pub(crate) fn write_value(
+        &self,
+        value: Spot,
+        options: &WriteOptions,
+        depth: usize,
+        out: &mut Vec<u8>,
+    ) {
+        self.walk(value, options, depth, out, |out, leaf| {
+            self.write_leaf(leaf, options.form, out);
+        });
+    }
+
+    /// Whether all nodes of a group have the same value as the first one.
+    fn is_equal_in_group(&self, first: Spot) -> bool {
+        let word = self.pattern[first.slot as usize];
+        let rows = first.rows as usize;
+        let start = first.first as usize + payload(word) * rows;
+        !is_leaf(word) || self.base.values.is_constant(start..start + rows)
+    }
+
+    /// Appends a string, a number, true, false or an empty array.
+    #[inline(always)]
+    fn write_leaf(&self, leaf: Spot, form: JsonForm, out: &mut Vec<u8>) {
+        let word = self.current_word(self.word(leaf));
+        match kind(word) {
+            TEXT | ID => {
+                let (start, end) = self.parts(word);
+                if kind(word) == ID
+                    && payload(word) < self.base.tails.count
+                    && self.base.has_plain_ids()
+                {
+                    out.push(b'"');
+                    out.extend_from_slice(start);
+                    out.extend_from_slice(end);
+                    out.push(b'"');
+                } else {
+                    write_string(out, start, end);
                 }
-                self.before = Before::Nothing;
             }
-            Event::Text(start, end) => write_string(&mut self.out, start, end),
-            Event::Number(text) => match self.form {
-                JsonForm::Source => self.out.extend_from_slice(text.as_bytes()),
-                JsonForm::JavaScript => number::write_javascript(&mut self.out, text),
+            LITERAL => match (self.literal(word), form) {
+                (text @ ("true" | "false"), _) | (text, JsonForm::Source) => {
+                    out.extend_from_slice(text.as_bytes());
+                }
+                (number, JsonForm::JavaScript) => number::write_javascript(out, number),
             },
-            Event::Bool(true) => self.out.extend_from_slice(b"true"),
-            Event::Bool(false) => self.out.extend_from_slice(b"false"),
-            Event::Null => self.out.extend_from_slice(b"null"),
+            _ => out.extend_from_slice(b"[]"),
         }
     }
 
-    fn open(&mut self, bracket: u8) {
-        self.out.push(bracket);
-        self.depth += 1;
-        self.before = Before::OpenBracket;
-    }
-
-    fn new_line(&mut self) {
-        if self.indent > 0 {
-            self.out.push(b'\n');
-            let spaces = self.depth * usize::from(self.indent);
-            self.out.resize(self.out.len() + spaces, b' ');
+    /// Appends the JSON of a value, and calls `leaf` for each part that `write_leaf` writes.
+    fn walk(
+        &self,
+        mut value: Spot,
+        options: &WriteOptions,
+        depth: usize,
+        out: &mut Vec<u8>,
+        mut leaf: impl FnMut(&mut Vec<u8>, Spot),
+    ) {
+        // The values to come in each open object or array, and its closing bracket.
+        let mut open: Vec<(Children<'_>, u8)> = Vec::new();
+        loop {
+            let word = self.pattern[value.slot as usize];
+            let children = self.children(value);
+            let is_empty = children.len() == 0;
+            match kind(word) {
+                NULL => out.extend_from_slice(b"null"),
+                OBJECT if is_empty => out.extend_from_slice(b"{}"),
+                OBJECT => {
+                    out.push(b'{');
+                    let sorts =
+                        options.form == JsonForm::JavaScript && self.keys.has_index(payload(word));
+                    let children = if sorts { children.sorted() } else { children };
+                    open.push((children, b'}'));
+                }
+                ARRAY | GROWN if !is_empty => {
+                    out.push(b'[');
+                    open.push((children, b']'));
+                }
+                _ => leaf(out, value),
+            }
+            let mut is_first = matches!(kind(word), OBJECT | ARRAY | GROWN) && !is_empty;
+            let key;
+            (key, value) = loop {
+                let Some((children, close)) = open.last_mut() else {
+                    return;
+                };
+                if let Some(child) = children.next() {
+                    break child;
+                }
+                let close = *close;
+                open.pop();
+                new_line(out, options.indent, depth + open.len());
+                out.push(close);
+                is_first = false;
+            };
+            if !is_first {
+                out.push(b',');
+            }
+            new_line(out, options.indent, depth + open.len());
+            if key != NONE {
+                write_string(out, self.keys.bytes(key), b"");
+                out.push(b':');
+                if options.indent > 0 {
+                    out.push(b' ');
+                }
+            }
         }
+    }
+}
+
+/// Starts a line `depth` levels deep, if there is an indent.
+fn new_line(out: &mut Vec<u8>, indent: u8, depth: usize) {
+    if indent > 0 {
+        out.push(b'\n');
+        out.resize(out.len() + depth * usize::from(indent), b' ');
     }
 }
 
@@ -343,16 +431,8 @@ pub fn array_index(key: &[u8]) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::cases::{cases, fixtures};
-    use crate::read::{Consumer, Parser, ReadError};
+    use crate::read::ReadError;
     use crate::tree::parse;
-
-    /// Copies a text without a change of the order.
-    impl Consumer for Writer {
-        fn event(&mut self, event: Event<'_>) -> Result<(), ReadError> {
-            Writer::event(self, event);
-            Ok(())
-        }
-    }
 
     fn rewrite(input: &[u8], form: JsonForm, indent: u8) -> Result<String, ReadError> {
         Ok(parse(input)?.json(form, indent))
@@ -379,19 +459,13 @@ mod tests {
             r#"{"b":0.10,"10":[1e400,-0,12345678901234567890],"2":"/A"}"#
         );
         for (name, bytes) in fixtures() {
-            let copy = |input: &[u8], indent| {
-                let (mut parser, mut writer) =
-                    (Parser::new(), Writer::new(JsonForm::Source, indent));
-                parser.push(input, &mut writer).ok()?;
-                parser.finish(&mut writer).ok()?;
-                Some(writer.out)
-            };
-            let Some(compact) = copy(&bytes, 0) else {
+            let Ok(compact) = rewrite(&bytes, JsonForm::Source, 0) else {
                 continue;
             };
-            let indented = copy(&bytes, 3).unwrap();
+            let indented = rewrite(&bytes, JsonForm::Source, 3).unwrap();
             assert!(indented.len() > compact.len(), "{name}");
-            assert_eq!(copy(&indented, 0), Some(compact), "{name}");
+            let again = rewrite(indented.as_bytes(), JsonForm::Source, 0).unwrap();
+            assert_eq!(again, compact, "{name}");
         }
     }
 

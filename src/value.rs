@@ -12,7 +12,7 @@ use crate::column::Bits;
 use crate::links::{Link, LinkKey, Target};
 use crate::schema;
 use crate::store::*;
-use crate::write::{JsonForm, Writer, write_string};
+use crate::write::{WriteOptions, write_string};
 
 /// The number of a node. It stays the same when the document changes, and no other node of the document gets it.
 ///
@@ -321,9 +321,9 @@ impl Document {
 
     /// The compact JSON of a value.
     pub(crate) fn json_of(&self, at: Spot) -> Vec<u8> {
-        let mut writer = Writer::new(JsonForm::Source, 0);
-        self.events(at, JsonForm::Source, &mut |event| writer.event(event));
-        writer.out
+        let mut out = Vec::new();
+        self.write_value(at, &WriteOptions::default(), 0, &mut out);
+        out
     }
 }
 

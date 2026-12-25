@@ -55,7 +55,14 @@ impl Maker {
     }
 
     fn id(&mut self) -> String {
-        const STARTS: &[&str] = &["", "urn:", "https://e.org/a/", "https://E.org/a#", "é/"];
+        const STARTS: &[&str] = &[
+            "",
+            "urn:",
+            "https://e.org/a/",
+            "https://E.org/a#",
+            "é/",
+            "\"\n/",
+        ];
         format!("{}{}", self.pick(STARTS), self.0.below(12))
     }
 

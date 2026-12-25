@@ -7,13 +7,13 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use crate::block::escape_stop;
 use crate::build::{Keys, Role};
 use crate::change::Revision;
 use crate::column::Column;
 use crate::find::Lowered;
 use crate::intern::Table;
 use crate::links::Index;
-use crate::read::Event;
 use crate::schema;
 use crate::write::{JsonForm, key_order};
 
@@ -194,6 +194,17 @@ pub struct Base {
     /// Id -> its string in `prefixes`.
     pub prefix_of: Column,
     pub prefixes: Strings,
+    /// JSON writes all ids as they are. Found out by the first text that is written.
+    pub plain_ids: OnceLock<bool>,
+}
+
+impl Base {
+    pub fn has_plain_ids(&self) -> bool {
+        *self.plain_ids.get_or_init(|| {
+            let is_plain = |bytes: &[u8]| escape_stop(bytes, 0) == bytes.len();
+            is_plain(&self.prefixes.bytes) && is_plain(&self.tails.bytes)
+        })
+    }
 }
 
 /// The root object without its nodes.
@@ -522,58 +533,6 @@ impl Document {
             .filter(|&word| kind(word) == TEXT)
     }
 
-    /// The events of a value, with the keys of its objects in the order of `form`.
-    pub(crate) fn events(&self, value: Spot, form: JsonForm, to: &mut impl FnMut(Event<'_>)) {
-        let mut open: Vec<_> = self.start(value, form, to).into_iter().collect();
-        while let Some((children, end)) = open.last_mut() {
-            let Some((key, value)) = children.next() else {
-                to(*end);
-                open.pop();
-                continue;
-            };
-            if key != NONE {
-                to(Event::Key(self.keys.bytes(key)));
-            }
-            open.extend(self.start(value, form, to));
-        }
-    }
-
-    /// The event of a leaf, or the first one of an object or array with its children and its last event.
-    #[inline(always)]
-    fn start(
-        &self,
-        value: Spot,
-        form: JsonForm,
-        to: &mut impl FnMut(Event<'_>),
-    ) -> Option<(Children<'_>, Event<'static>)> {
-        let word = self.current_word(self.word(value));
-        match kind(word) {
-            OBJECT => {
-                to(Event::StartObject);
-                let mut members = self.children(value);
-                if form == JsonForm::JavaScript && self.keys.has_index(payload(word)) {
-                    members.sort(form);
-                }
-                return Some((members, Event::EndObject));
-            }
-            ARRAY | GROWN => {
-                to(Event::StartArray);
-                return Some((self.children(value), Event::EndArray));
-            }
-            NULL => to(Event::Null),
-            LITERAL => to(match self.literal(word) {
-                "true" => Event::Bool(true),
-                "false" => Event::Bool(false),
-                number => Event::Number(number),
-            }),
-            _ => {
-                let (start, end) = self.parts(word);
-                to(Event::Text(start, end));
-            }
-        }
-        None
-    }
-
     /// The text of a number, of true or of false.
     pub(crate) fn literal(&self, word: u32) -> &str {
         std::str::from_utf8(self.parts(word).0).unwrap_or_default()
@@ -615,15 +574,18 @@ impl Children<'_> {
         self
     }
 
-    fn sort(&mut self, form: JsonForm) {
-        let document = self.document;
-        let members: Vec<_> = self.by_ref().collect();
-        let names: Vec<_> = members
-            .iter()
-            .map(|&(key, _)| document.keys.bytes(key))
-            .collect();
-        let order = key_order(&names, form);
-        self.rest = order.iter().rev().map(|&at| members[at]).collect();
+    /// In the order of JavaScript.
+    pub fn sorted(self) -> Self {
+        let keys = &self.document.keys;
+        let sorted = self.clone();
+        let members: Vec<_> = self.collect();
+        let names: Vec<_> = members.iter().map(|&(key, _)| keys.bytes(key)).collect();
+        let order = key_order(&names, JsonForm::JavaScript);
+        Children {
+            left: 0,
+            rest: order.iter().rev().map(|&at| members[at]).collect(),
+            ..sorted
+        }
     }
 }
 

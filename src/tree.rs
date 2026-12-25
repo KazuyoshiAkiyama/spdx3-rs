@@ -3,8 +3,9 @@
 
 //! A JSON value in memory. Only the tests use it.
 
+use crate::number::write_javascript;
 use crate::read::{Consumer, Event, Parser, ReadError};
-use crate::write::{JsonForm, Writer, key_order};
+use crate::write::{JsonForm, key_order, write_string};
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Tree {
@@ -28,31 +29,47 @@ pub fn parse(json: &[u8]) -> Result<Tree, ReadError> {
 impl Tree {
     /// The JSON of the value, with only the last value of a repeated key.
     pub fn json(&self, form: JsonForm, indent: u8) -> String {
-        let mut writer = Writer::new(form, indent);
-        self.write(&mut writer, form);
-        String::from_utf8(writer.out).unwrap()
+        let mut out = Vec::new();
+        let line = match indent {
+            0 => String::new(),
+            _ => "\n".into(),
+        };
+        self.write(form, &" ".repeat(indent.into()), &line, &mut out);
+        String::from_utf8(out).unwrap()
     }
 
-    fn write(&self, writer: &mut Writer, form: JsonForm) {
+    /// `line` is what stands before a value on this level.
+    fn write(&self, form: JsonForm, indent: &str, line: &str, out: &mut Vec<u8>) {
+        let inner = format!("{line}{indent}");
         match self {
-            Tree::Object(members) => {
-                writer.event(Event::StartObject);
+            Tree::Object(members) if !members.is_empty() => {
                 let keys: Vec<_> = members.iter().map(|(key, _)| key).collect();
-                for at in key_order(&keys, form) {
-                    writer.event(Event::Key(&members[at].0));
-                    members[at].1.write(writer, form);
+                for (place, at) in key_order(&keys, form).into_iter().enumerate() {
+                    out.push(b"{,"[usize::from(place > 0)]);
+                    out.extend_from_slice(inner.as_bytes());
+                    write_string(out, &members[at].0, b"");
+                    out.extend_from_slice(if indent.is_empty() { b":" } else { b": " });
+                    members[at].1.write(form, indent, &inner, out);
                 }
-                writer.event(Event::EndObject);
+                out.extend_from_slice(line.as_bytes());
+                out.push(b'}');
             }
-            Tree::Array(items) => {
-                writer.event(Event::StartArray);
-                items.iter().for_each(|item| item.write(writer, form));
-                writer.event(Event::EndArray);
+            Tree::Array(items) if !items.is_empty() => {
+                for (place, item) in items.iter().enumerate() {
+                    out.push(b"[,"[usize::from(place > 0)]);
+                    out.extend_from_slice(inner.as_bytes());
+                    item.write(form, indent, &inner, out);
+                }
+                out.extend_from_slice(line.as_bytes());
+                out.push(b']');
             }
-            Tree::Text(text) => writer.event(Event::Text(text, b"")),
-            Tree::Number(text) => writer.event(Event::Number(text)),
-            Tree::Bool(value) => writer.event(Event::Bool(*value)),
-            Tree::Null => writer.event(Event::Null),
+            Tree::Object(_) => out.extend_from_slice(b"{}"),
+            Tree::Array(_) => out.extend_from_slice(b"[]"),
+            Tree::Text(text) => write_string(out, text, b""),
+            Tree::Number(text) if form == JsonForm::JavaScript => write_javascript(out, text),
+            Tree::Number(text) => out.extend_from_slice(text.as_bytes()),
+            Tree::Bool(value) => out.extend_from_slice(value.to_string().as_bytes()),
+            Tree::Null => out.extend_from_slice(b"null"),
         }
     }
 
@@ -104,7 +121,7 @@ impl Consumer for Builder {
                 self.add(key, value);
             }
             Event::Key(text) => self.key = text.to_vec(),
-            Event::Text(text, _) => self.add(key, Tree::Text(text.to_vec())),
+            Event::Text(text) => self.add(key, Tree::Text(text.to_vec())),
             Event::Number(text) => self.add(key, Tree::Number(text.to_string())),
             Event::Bool(value) => self.add(key, Tree::Bool(value)),
             Event::Null => self.add(key, Tree::Null),

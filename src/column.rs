@@ -135,6 +135,14 @@ impl Column {
         })
     }
 
+    /// Whether the numbers at `places` are all the same.
+    pub fn is_constant(&self, places: Range<usize>) -> bool {
+        let first = self.get(places.start);
+        self.parts(places).all(|(part, low, high)| {
+            low == high && low == first || self.numbers(part).all(|number| number == first)
+        })
+    }
+
     /// For ascending numbers: the last place in `places` whose number is not above `number`. The first one's is not.
     pub fn place_of(&self, number: u32, places: Range<usize>) -> usize {
         let Range { mut start, mut end } = places;

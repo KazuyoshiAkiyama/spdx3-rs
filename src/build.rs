@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::column::Column;
 use crate::intern::Interner;
@@ -13,7 +13,7 @@ use crate::limits::{NODES, VALUES};
 use crate::read::{Consumer, Event, Limit, Parser, ReadError};
 use crate::schema;
 use crate::store::*;
-use crate::write::{JsonForm, array_index, key_order};
+use crate::write::{JsonForm, WriteOptions, array_index, key_order};
 
 /// What a key says about the value under it.
 #[derive(Clone, Copy, PartialEq)]
@@ -217,20 +217,8 @@ impl Cells {
                 self.holds_ids = open.holds_ids;
                 return Ok(self.open.is_empty());
             }
-            Event::Text(start, end) => {
-                // Strings from the parser are in one part, and need no copy.
-                let whole;
-                let text = if end.is_empty() {
-                    start
-                } else {
-                    whole = [start, end].concat();
-                    &whole
-                };
-                match self.holds_ids {
-                    true => cell(ID, codes.id(text)?),
-                    false => cell(TEXT, codes.text(text)?),
-                }
-            }
+            Event::Text(text) if self.holds_ids => cell(ID, codes.id(text)?),
+            Event::Text(text) => cell(TEXT, codes.text(text)?),
             Event::Number(text) => cell(LITERAL, codes.text(text.as_bytes())?),
             Event::Bool(value) => {
                 cell(LITERAL, codes.text(if value { b"true" } else { b"false" })?)
@@ -464,6 +452,7 @@ impl Builder {
             tails,
             prefix_of,
             prefixes: Strings::new(codes.prefixes),
+            plain_ids: OnceLock::new(),
         };
         let pattern = pattern.as_chunks().0.iter();
         let pattern = pattern.map(|&word| u32::from_le_bytes(word)).collect();
@@ -678,16 +667,15 @@ impl Document {
 
     /// The same document without what edits left behind.
     pub(crate) fn rebuilt(&self) -> Document {
-        let mut builder = Builder::new();
-        for node in self.nodes() {
-            self.events(node.top(), JsonForm::Source, &mut |event| {
-                builder
-                    .event(event)
-                    .expect("a document that was within the limits still is");
-            });
+        const WITHIN: &str = "a document stays within what the reader accepts";
+        let mut reader = Reader::new();
+        let mut json = Vec::new();
+        let mut pieces = self.clone().into_json_pieces(&WriteOptions::default());
+        while pieces.next(&mut json, 1 << 16) {
+            reader.push(&json).expect(WITHIN);
+            json.clear();
         }
-        let mut document = builder.finish();
-        document.root = self.root.clone();
+        let mut document = reader.finish().expect(WITHIN);
         document.report = self.report.clone();
         document
     }

@@ -104,8 +104,7 @@ pub enum Event<'a> {
     StartArray,
     EndArray,
     Key(&'a [u8]),
-    /// In two parts, of which the parser leaves the second one empty.
-    Text(&'a [u8], &'a [u8]),
+    Text(&'a [u8]),
     /// The text of the number in the input.
     Number(&'a str),
     Bool(bool),
@@ -378,7 +377,7 @@ impl Parser {
             to.event(Event::Key(text))
         } else {
             self.next = self.after_value();
-            to.event(Event::Text(text, b""))
+            to.event(Event::Text(text))
         }
     }
 }
@@ -458,7 +457,7 @@ mod tests {
         fn event(&mut self, event: Event<'_>) -> Result<(), ReadError> {
             let line = match event {
                 Event::Key(text) => format!("key {}", text.escape_ascii()),
-                Event::Text(text, _) => format!("text {}", text.escape_ascii()),
+                Event::Text(text) => format!("text {}", text.escape_ascii()),
                 Event::Number(text) => format!("number {text}"),
                 other => format!("{other:?}"),
             };
@@ -652,7 +651,7 @@ mod tests {
             fn event(&mut self, event: Event<'_>) -> Result<(), ReadError> {
                 self.0 += match event {
                     Event::Number(text) => text.len(),
-                    Event::Text(text, _) => text.len(),
+                    Event::Text(text) => text.len(),
                     _ => 1,
                 };
                 Ok(())
