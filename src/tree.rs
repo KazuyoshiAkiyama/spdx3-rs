@@ -4,7 +4,9 @@
 //! A JSON value in memory. Only the tests use it.
 
 use crate::read::{Consumer, Event, Parser, ReadError};
+use crate::write::{JsonForm, Writer, key_order};
 
+#[derive(Clone, PartialEq, Debug)]
 pub enum Tree {
     /// The members in the order of the input, repeated keys included.
     Object(Vec<(Vec<u8>, Tree)>),
@@ -21,6 +23,56 @@ pub fn parse(json: &[u8]) -> Result<Tree, ReadError> {
     parser.push(json, &mut builder)?;
     parser.finish(&mut builder)?;
     Ok(builder.root.expect("a whole JSON text has a value"))
+}
+
+impl Tree {
+    /// The JSON of the value, with only the last value of a repeated key.
+    pub fn json(&self, form: JsonForm, indent: u8) -> String {
+        let mut writer = Writer::new(form, indent);
+        self.write(&mut writer, form);
+        String::from_utf8(writer.out).unwrap()
+    }
+
+    fn write(&self, writer: &mut Writer, form: JsonForm) {
+        match self {
+            Tree::Object(members) => {
+                writer.event(Event::StartObject);
+                let keys: Vec<_> = members.iter().map(|(key, _)| key).collect();
+                for at in key_order(&keys, form) {
+                    writer.event(Event::Key(&members[at].0));
+                    members[at].1.write(writer, form);
+                }
+                writer.event(Event::EndObject);
+            }
+            Tree::Array(items) => {
+                writer.event(Event::StartArray);
+                items.iter().for_each(|item| item.write(writer, form));
+                writer.event(Event::EndArray);
+            }
+            Tree::Text(text) => writer.event(Event::Text(text, b"")),
+            Tree::Number(text) => writer.event(Event::Number(text)),
+            Tree::Bool(value) => writer.event(Event::Bool(*value)),
+            Tree::Null => writer.event(Event::Null),
+        }
+    }
+
+    /// The last value under a key.
+    pub fn get(&self, key: &str) -> Option<&Tree> {
+        let Tree::Object(members) = self else {
+            return None;
+        };
+        let mut members = members.iter().rev();
+        members
+            .find(|(other, _)| other == key.as_bytes())
+            .map(|(_, value)| value)
+    }
+
+    pub fn items(&self) -> &[Tree] {
+        match self {
+            Tree::Array(items) => items,
+            one => std::slice::from_ref(one),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -52,7 +104,7 @@ impl Consumer for Builder {
                 self.add(key, value);
             }
             Event::Key(text) => self.key = text.to_vec(),
-            Event::Text(text) => self.add(key, Tree::Text(text.to_vec())),
+            Event::Text(text, _) => self.add(key, Tree::Text(text.to_vec())),
             Event::Number(text) => self.add(key, Tree::Number(text.to_string())),
             Event::Bool(value) => self.add(key, Tree::Bool(value)),
             Event::Null => self.add(key, Tree::Null),

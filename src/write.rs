@@ -3,17 +3,175 @@
 
 //! Writes events as JSON.
 
+use std::io;
+
 use crate::block;
 use crate::number;
 use crate::read::Event;
+use crate::store::Document;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// How numbers and the order of keys are written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum JsonForm {
     /// Numbers with the digits of the input, keys in the order of the input.
     #[default]
     Source,
-    /// The bytes of `JSON.stringify(JSON.parse(input))` of JavaScript.
+    /// The bytes of `JSON.stringify(JSON.parse(input))` of JavaScript: `1.0` becomes `1`, `1e400` becomes `null`, and keys that are whole numbers come first.
+    ///
+    /// Unstable: it can change before version 1.0.
     JavaScript,
+}
+
+/// How a document is written. The default is [`JsonForm::Source`] without white space.
+///
+/// ```
+/// use spdx3_rs::{Document, JsonForm, WriteOptions};
+///
+/// let document = Document::from_slice(br#"{"@graph": [{"type": "Person", "x": 1.0}]}"#)?;
+/// let mut out = Vec::new();
+/// document.write_json(&WriteOptions::default(), &mut out)?;
+/// assert_eq!(out, br#"{"@graph":[{"type":"Person","x":1.0}]}"#);
+///
+/// out.clear();
+/// document.write_json(&WriteOptions::default().form(JsonForm::JavaScript).indent(1), &mut out)?;
+/// assert_eq!(out, b"{\n \"@graph\": [\n  {\n   \"type\": \"Person\",\n   \"x\": 1\n  }\n ]\n}");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct WriteOptions {
+    form: JsonForm,
+    indent: u8,
+}
+
+impl WriteOptions {
+    /// Sets the number of spaces for each level. With 0 there is no white space.
+    ///
+    /// With more, a document of deep nesting can become 2,000 times as long, so do not indent what a stranger sent.
+    pub fn indent(mut self, spaces: u8) -> WriteOptions {
+        self.indent = spaces;
+        self
+    }
+
+    /// Sets the form of numbers and the order of keys.
+    pub fn form(mut self, form: JsonForm) -> WriteOptions {
+        self.form = form;
+        self
+    }
+}
+
+/// Where the writing of a document stands.
+struct Progress {
+    writer: Writer,
+    /// The place in `@graph` of the next node, and past the last one when all is written.
+    position: usize,
+}
+
+impl Progress {
+    fn new(options: &WriteOptions) -> Progress {
+        Progress {
+            writer: Writer::new(options.form, options.indent),
+            position: 0,
+        }
+    }
+
+    /// Appends at least one node to `out`, and more until there are `about` new bytes. False if nothing was left.
+    fn next(&mut self, document: &Document, out: &mut Vec<u8>, about: usize) -> bool {
+        let Progress { writer, position } = self;
+        if *position > document.len() {
+            return false;
+        }
+        std::mem::swap(&mut writer.out, out);
+        let end = writer.out.len().saturating_add(about);
+        if *position == 0 {
+            document.write_root(writer, false);
+        }
+        while let Some(node) = document.nth(*position) {
+            document.events(node.top(), writer.form, &mut |event| writer.event(event));
+            *position += 1;
+            if writer.out.len() >= end {
+                break;
+            }
+        }
+        if *position == document.len() {
+            document.write_root(writer, true);
+            *position += 1;
+        }
+        std::mem::swap(&mut writer.out, out);
+        true
+    }
+}
+
+/// The JSON of a document in pieces, for a program that does other work between them.
+///
+/// Unstable: it can change before version 1.0.
+///
+/// ```
+/// use spdx3_rs::{Document, WriteOptions};
+///
+/// let json = br#"{"@graph":[{"type":"Person"},{"type":"Person"}]}"#;
+/// let document = Document::from_slice(json)?;
+/// // The user can go on with `document` while its clone is written.
+/// let mut pieces = document.clone().into_json_pieces(&WriteOptions::default());
+/// let mut out = Vec::new();
+/// while pieces.next(&mut out, 10) {}
+/// assert_eq!(out, json);
+/// # Ok::<(), spdx3_rs::ReadError>(())
+/// ```
+pub struct JsonPieces {
+    document: Document,
+    progress: Progress,
+}
+
+impl JsonPieces {
+    /// Appends about `about` bytes to `out`, but always whole nodes. False if nothing was left.
+    pub fn next(&mut self, out: &mut Vec<u8>, about: usize) -> bool {
+        self.progress.next(&self.document, out, about)
+    }
+}
+
+impl Document {
+    /// Gives the JSON in pieces.
+    ///
+    /// Unstable: it can change before version 1.0.
+    pub fn into_json_pieces(self, options: &WriteOptions) -> JsonPieces {
+        JsonPieces {
+            document: self,
+            progress: Progress::new(options),
+        }
+    }
+
+    /// Writes the document as JSON. See [`WriteOptions`].
+    pub fn write_json(&self, options: &WriteOptions, mut to: impl io::Write) -> io::Result<()> {
+        let mut progress = Progress::new(options);
+        let mut out = Vec::new();
+        while progress.next(self, &mut out, 1 << 16) {
+            to.write_all(&out)?;
+            out.clear();
+        }
+        Ok(())
+    }
+
+    /// Writes the part of the root before its nodes, or the part behind them.
+    fn write_root(&self, writer: &mut Writer, behind: bool) {
+        let Some(root) = &self.root else { return };
+        let (mut depth, mut at_graph, mut is_behind) = (0, false, false);
+        for node in root.document.nodes() {
+            root.document.events(node.top(), writer.form, &mut |event| {
+                let starts_nodes = at_graph && event == Event::StartArray;
+                at_graph = depth == 1 && event == Event::Key(b"@graph");
+                match event {
+                    Event::StartObject | Event::StartArray => depth += 1,
+                    Event::EndObject | Event::EndArray => depth -= 1,
+                    _ => {}
+                }
+                if is_behind == behind {
+                    writer.event(event);
+                }
+                is_behind |= starts_nodes;
+            });
+        }
+    }
 }
 
 /// Writes one JSON value. The caller puts the keys of an object into the order of `key_order`.
@@ -68,14 +226,14 @@ impl Writer {
             Event::EndObject => self.out.push(b'}'),
             Event::EndArray => self.out.push(b']'),
             Event::Key(key) => {
-                write_string(&mut self.out, key);
+                write_string(&mut self.out, key, b"");
                 self.out.push(b':');
                 if self.indent > 0 {
                     self.out.push(b' ');
                 }
                 self.before = Before::Nothing;
             }
-            Event::Text(text) => write_string(&mut self.out, text),
+            Event::Text(start, end) => write_string(&mut self.out, start, end),
             Event::Number(text) => match self.form {
                 JsonForm::Source => self.out.extend_from_slice(text.as_bytes()),
                 JsonForm::JavaScript => number::write_javascript(&mut self.out, text),
@@ -108,13 +266,14 @@ impl Writer {
 /// ```
 pub fn json_string(text: &str) -> String {
     let mut out = Vec::with_capacity(text.len() + 2);
-    write_string(&mut out, text.as_bytes());
+    write_string(&mut out, text.as_bytes(), b"");
     String::from_utf8(out).expect("the escapes are ASCII")
 }
 
-fn write_string(out: &mut Vec<u8>, text: &[u8]) {
+pub fn write_string(out: &mut Vec<u8>, start: &[u8], end: &[u8]) {
     out.push(b'"');
-    escape(out, text);
+    escape(out, start);
+    escape(out, end);
     out.push(b'"');
 }
 
@@ -175,7 +334,7 @@ pub fn key_order(keys: &[impl AsRef<[u8]>], form: JsonForm) -> Vec<usize> {
 }
 
 /// The number of a key that JavaScript lists before the other keys.
-fn array_index(key: &[u8]) -> Option<u32> {
+pub fn array_index(key: &[u8]) -> Option<u32> {
     let index: u32 = std::str::from_utf8(key).ok()?.parse().ok()?;
     (index != u32::MAX && index.to_string().as_bytes() == key).then_some(index)
 }
@@ -185,7 +344,7 @@ mod tests {
     use super::*;
     use crate::cases::{cases, fixtures};
     use crate::read::{Consumer, Parser, ReadError};
-    use crate::tree::{Tree, parse};
+    use crate::tree::parse;
 
     /// Copies a text without a change of the order.
     impl Consumer for Writer {
@@ -195,34 +354,8 @@ mod tests {
         }
     }
 
-    fn write_tree(writer: &mut Writer, tree: &Tree) {
-        match tree {
-            Tree::Object(members) => {
-                writer.event(Event::StartObject);
-                let keys: Vec<_> = members.iter().map(|(key, _)| key).collect();
-                for at in key_order(&keys, writer.form) {
-                    writer.event(Event::Key(&members[at].0));
-                    write_tree(writer, &members[at].1);
-                }
-                writer.event(Event::EndObject);
-            }
-            Tree::Array(items) => {
-                writer.event(Event::StartArray);
-                items.iter().for_each(|item| write_tree(writer, item));
-                writer.event(Event::EndArray);
-            }
-            Tree::Text(text) => writer.event(Event::Text(text)),
-            Tree::Number(text) => writer.event(Event::Number(text)),
-            Tree::Bool(value) => writer.event(Event::Bool(*value)),
-            Tree::Null => writer.event(Event::Null),
-        }
-    }
-
     fn rewrite(input: &[u8], form: JsonForm, indent: u8) -> Result<String, ReadError> {
-        let tree = parse(input)?;
-        let mut writer = Writer::new(form, indent);
-        write_tree(&mut writer, &tree);
-        Ok(String::from_utf8(writer.out).unwrap())
+        Ok(parse(input)?.json(form, indent))
     }
 
     #[test]

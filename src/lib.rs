@@ -1,31 +1,67 @@
 // SPDX-FileCopyrightText: 2026 Kazuyoshi Akiyama
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Core library for SPDX 3 documents: [`schema`] and [`json_string`].
+//! Reads and writes SPDX 3 documents in JSON-LD.
+//!
+//! [`Document::read`] takes the JSON. [`Document::get`] and [`Document::of_class`] give nodes, which are the objects of `@graph`,
+//! and [`Node::links`] and [`Node::referrers`] lead from one node to others. [`Document::write_json`] writes the JSON again.
+//!
+//! ```
+//! use spdx3_rs::{Document, Target};
+//!
+//! let json = br#"{"@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld", "@graph": [
+//!     {"type": "software_Package", "spdxId": "urn:app", "name": "app"},
+//!     {"type": "software_Package", "spdxId": "urn:zlib", "name": "zlib"},
+//!     {"type": "Relationship", "spdxId": "urn:r", "relationshipType": "dependsOn", "from": "urn:app", "to": ["urn:zlib"]}
+//! ]}"#;
+//! let document = Document::from_slice(json)?;
+//! let mut names = Vec::new();
+//! for relationship in document.of_class("Relationship").filter_map(|node| node.relationship()) {
+//!     if relationship.kind().is_some_and(|kind| kind == "dependsOn") {
+//!         for target in relationship.to() {
+//!             if let Target::Node(node) = target {
+//!                 names.extend(node.object().text("name"));
+//!             }
+//!         }
+//!     }
+//! }
+//! assert_eq!(names, ["zlib"]);
+//! # Ok::<(), spdx3_rs::ReadError>(())
+//! ```
+//!
+//! The SPDX 3 form of JSON-LD is read as it stands. Short ids are not expanded, and other contexts are not applied; [`ReadReport::standard_context`] tells when that matters.
+//! A document is not validated: unknown classes, properties and values are kept.
 
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
+#![expect(dead_code, reason = "the next parts of the store use the rest")]
 
-// `dead_code`: the document store will use these modules.
-#[cfg_attr(not(test), expect(dead_code))]
 mod block;
-#[cfg_attr(not(test), expect(dead_code))]
+mod build;
+mod column;
 mod intern;
-#[cfg_attr(not(test), allow(dead_code))]
+mod links;
 mod number;
-#[cfg_attr(not(test), expect(dead_code))]
 mod read;
 pub mod schema;
 #[rustfmt::skip]
 mod schema_table;
-#[cfg_attr(not(test), expect(dead_code))]
+mod store;
+mod value;
 mod write;
 
-pub use write::json_string;
+pub use build::Reader;
+pub use links::{Link, LinkKey, Target};
+pub use read::{Limit, ReadError};
+pub use store::{Document, ReadReport};
+pub use value::{Array, Key, Node, NodeId, Number, Object, Relationship, Text, TextId, Value};
+pub use write::{JsonForm, JsonPieces, WriteOptions, json_string};
 
 #[cfg(test)]
 mod cases;
 #[cfg(test)]
 mod random;
+#[cfg(test)]
+mod tests;
 #[cfg(test)]
 mod tree;

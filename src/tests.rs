@@ -1,0 +1,592 @@
+// SPDX-FileCopyrightText: 2026 Kazuyoshi Akiyama
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The public API against a slow and simple model: trees of JSON, and walks over all of them.
+
+use std::collections::BTreeMap;
+
+use crate::cases::{cases, fixtures};
+use crate::random::Random;
+use crate::schema::{is_reference, is_subclass};
+use crate::tree::{Tree, parse};
+use crate::*;
+
+fn write(document: &Document, form: JsonForm, indent: u8) -> String {
+    let mut out = Vec::new();
+    let options = WriteOptions::default().form(form).indent(indent);
+    document.write_json(&options, &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+fn source(document: &Document) -> String {
+    write(document, JsonForm::Source, 0)
+}
+
+fn read(json: &str) -> Document {
+    Document::from_slice(json.as_bytes()).unwrap_or_else(|error| panic!("{error}: {json}"))
+}
+
+/// A document with nodes and nothing else.
+fn graph(nodes: &[impl AsRef<str>]) -> Document {
+    let nodes: Vec<_> = nodes.iter().map(AsRef::as_ref).collect();
+    read(&format!(r#"{{"@graph":[{}]}}"#, nodes.join(",")))
+}
+
+/// The fixtures that are documents.
+fn documents() -> Vec<(String, Vec<u8>, Document)> {
+    let documents: Vec<_> = fixtures()
+        .into_iter()
+        .filter_map(|(name, bytes)| {
+            let document = Document::from_slice(&bytes).ok()?;
+            Some((name, bytes, document))
+        })
+        .collect();
+    assert!(documents.len() > 25);
+    documents
+}
+
+/// Nodes with everything that the answers depend on, and few enough ids that they meet.
+struct Maker(Random);
+
+impl Maker {
+    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+        from[self.0.below(from.len())]
+    }
+
+    fn id(&mut self) -> String {
+        const STARTS: &[&str] = &["", "urn:", "https://e.org/a/", "https://E.org/a#", "é/"];
+        format!("{}{}", self.pick(STARTS), self.0.below(12))
+    }
+
+    fn value(&mut self, depth: usize) -> String {
+        let texts = [
+            r#""""#,
+            r#""ab\u0000c""#,
+            r#""ab/3""#,
+            r#""STRASSE straße""#,
+            r#""\ud800x""#,
+            r#""ΟΔΟΣ""#,
+            r#""İK""#,
+            r#""true""#,
+            "null",
+            "true",
+            "1.0",
+            "1.0",
+            "-0",
+            "12345678901234567890",
+            "1e400",
+        ];
+        match self.0.below(if depth == 0 { 6 } else { 10 }) {
+            0..3 => self.pick(&texts).into(),
+            3..6 => json_string(&self.id()),
+            6..8 => {
+                let items: Vec<_> = (0..self.0.below(4))
+                    .map(|_| self.value(depth - 1))
+                    .collect();
+                format!("[{}]", items.join(","))
+            }
+            _ => self.object(depth - 1),
+        }
+    }
+
+    fn key(&mut self) -> &'static str {
+        const KEYS: &[&str] = &[
+            "from",
+            "to",
+            "to",
+            "element",
+            "createdBy",
+            "creationInfo",
+            "name",
+            "comment",
+            "spdxId",
+            "@id",
+            "type",
+            "7",
+            "10",
+            "x\\ud800",
+        ];
+        self.pick(KEYS)
+    }
+
+    fn class(&mut self) -> &'static str {
+        const CLASSES: &[&str] = &[
+            r#""Relationship""#,
+            r#""LifecycleScopedRelationship""#,
+            r#""software_File""#,
+            r#""software_Package""#,
+            r#""CreationInfo""#,
+            r#""x_Unknown""#,
+            r#"["software_SoftwareArtifact","software_File"]"#,
+            r#"["x_Unknown",3,"Bom","Element"]"#,
+        ];
+        self.pick(CLASSES)
+    }
+
+    fn object(&mut self, depth: usize) -> String {
+        let mut members = Vec::new();
+        if self.0.below(8) > 0 {
+            members.push(format!(r#""type":{}"#, self.class()));
+        }
+        if self.0.below(8) > 0 {
+            members.push(format!(r#""spdxId":{}"#, json_string(&self.id())));
+        }
+        for _ in 0..self.0.below(5) {
+            members.push(format!(r#""{}":{}"#, self.key(), self.value(depth)));
+        }
+        format!("{{{}}}", members.join(","))
+    }
+
+    fn nodes(&mut self, most: usize) -> Vec<String> {
+        (0..self.0.below(most + 1))
+            .map(|_| self.object(3))
+            .collect()
+    }
+}
+
+// The model: what the answers have to be, by a walk over trees.
+
+fn text(tree: &Tree) -> Option<String> {
+    match tree {
+        // Lone halves stay different from each other this way.
+        Tree::Text(text) => Some(match std::str::from_utf8(text) {
+            Ok(text) => text.into(),
+            Err(_) => format!("not UTF-8: {}", text.escape_ascii()),
+        }),
+        _ => None,
+    }
+}
+
+fn id_of(tree: &Tree) -> Option<String> {
+    ["spdxId", "@id"]
+        .iter()
+        .find_map(|key| text(tree.get(key)?))
+}
+
+fn types(tree: &Tree) -> Vec<String> {
+    let types = tree.get("type").map(Tree::items).unwrap_or_default();
+    types.iter().filter_map(text).collect()
+}
+
+/// The references below a value: the name of the key and the id.
+fn references(value: &Tree, key: Option<&str>, found: &mut Vec<(String, String)>) {
+    match value {
+        Tree::Text(_) => found.extend(key.map(|key| (key.into(), text(value).unwrap()))),
+        Tree::Array(items) => items.iter().for_each(|item| references(item, key, found)),
+        Tree::Object(members) => {
+            found.extend(key.and_then(|key| Some((key.into(), id_of(value)?))));
+            for (name, value) in members {
+                let name = std::str::from_utf8(name).ok();
+                references(value, name.filter(|name| is_reference(name)), found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The links of a node, with `<from>` and `<to>` for the ends of a relationship.
+fn links(node: &Tree) -> Vec<(String, String)> {
+    let is_relationship = types(node)
+        .iter()
+        .any(|name| name.ends_with("Relationship"));
+    let Tree::Object(members) = node else {
+        panic!()
+    };
+    let mut found = Vec::new();
+    for (name, value) in members {
+        let name = std::str::from_utf8(name).unwrap_or_default();
+        let end = format!("<{name}>");
+        let key = match name {
+            "from" | "to" if is_relationship => Some(&*end),
+            _ => Some(name).filter(|name| is_reference(name)),
+        };
+        references(value, key, &mut found);
+    }
+    found
+}
+
+fn shown(text: Text<'_>) -> String {
+    match text.to_str() {
+        Some(text) => text.into_owned(),
+        None => {
+            let json = Value::Text(text).to_string();
+            super::tests::text(&parse(json.as_bytes()).unwrap()).unwrap()
+        }
+    }
+}
+
+fn target(target: Target<'_>) -> Result<usize, String> {
+    match target {
+        Target::Node(node) => Ok(u32::from(node.at()) as usize),
+        Target::Unknown(id) => Err(shown(id)),
+    }
+}
+
+/// Asks the document everything, and compares with walks over its nodes as trees.
+fn check(document: &Document, nodes: &[Tree]) {
+    assert_eq!(document.len(), nodes.len());
+    assert_eq!(document.nodes().len(), nodes.len());
+    let numbers: Vec<_> = document.nodes().map(|node| node.at()).collect();
+    let mut first = BTreeMap::new();
+    let mut owners = BTreeMap::<_, Vec<_>>::new();
+    for (tree, &at) in nodes.iter().zip(&numbers) {
+        if let Some(id) = id_of(tree) {
+            first.entry(id.clone()).or_insert(at);
+            owners.entry(id).or_default().push(at);
+        }
+    }
+    let mut referrers = BTreeMap::<_, Vec<_>>::new();
+    for (position, (node, tree)) in document.nodes().zip(nodes).enumerate() {
+        let at = node.at();
+        assert_eq!(document.position(at), Some(position));
+        assert_eq!(document.nth(position).unwrap().at(), at);
+        assert_eq!(document.node(at).unwrap().at(), at);
+        assert_eq!(node.id().map(shown), id_of(tree));
+        assert_eq!(node.object().to_string(), tree.json(JsonForm::Source, 0));
+        // A key with a lone half has no `str` to ask with.
+        let members = node.object().iter();
+        for (key, value) in members.filter(|(key, _)| !key.contains('\u{fffd}')) {
+            let found = node.object().get(key).unwrap();
+            assert_eq!(found.to_string(), value.to_string());
+        }
+        let named = |link: &Link<'_>| match link.key {
+            LinkKey::From => "<from>".into(),
+            LinkKey::To => "<to>".into(),
+            LinkKey::Property(key) => document.key_name(key).unwrap().to_string(),
+        };
+        let found: Vec<_> = node
+            .links()
+            .map(|link| (named(&link), target(link.to)))
+            .collect();
+        let expected: Vec<_> = links(tree)
+            .into_iter()
+            .map(|(key, id)| {
+                let to = first.get(&id).map(|&at| u32::from(at) as usize);
+                (key, to.ok_or(id))
+            })
+            .collect();
+        assert_eq!(found, expected);
+        if let Some(relationship) = node.relationship() {
+            let ends = |name: &str| -> Vec<_> {
+                let ends = expected.iter().filter(|(key, _)| key == name);
+                ends.map(|(_, to)| to.clone()).collect()
+            };
+            assert_eq!(
+                relationship.from().map(target).collect::<Vec<_>>(),
+                ends("<from>")
+            );
+            assert_eq!(
+                relationship.to().map(target).collect::<Vec<_>>(),
+                ends("<to>")
+            );
+        }
+        for (key, to) in expected {
+            if let Ok(to) = to {
+                referrers.entry(to).or_default().push((key, at));
+            }
+        }
+        for class in [
+            "Element",
+            "Relationship",
+            "software_SoftwareArtifact",
+            "x_Unknown",
+        ] {
+            let expected = types(tree).iter().any(|name| is_subclass(name, class));
+            assert_eq!(node.is(class), expected);
+        }
+        let named = |link: Link<'_>| (named(&link), link.from.at());
+        let found: Vec<_> = node.referrers().map(named).collect();
+        // Referrers come sorted by node, and all links to a node come from nodes that are compared here.
+        referrers.entry(u32::from(at) as usize).or_default();
+        assert!(found.is_sorted_by_key(|(_, from)| *from));
+    }
+    for (to, expected) in referrers {
+        let node = document.node(NodeId::from(to as u32)).unwrap();
+        let mut found: Vec<_> = node
+            .referrers()
+            .map(|link| {
+                assert_eq!(target(link.to), Ok(to));
+                let key = match link.key {
+                    LinkKey::From => "<from>",
+                    LinkKey::To => "<to>",
+                    LinkKey::Property(key) => document.key_name(key).unwrap(),
+                };
+                (key.to_string(), link.from.at())
+            })
+            .collect();
+        found.sort_by_key(|(_, from)| *from);
+        assert_eq!(found, expected);
+    }
+    for (id, expected) in &owners {
+        if !id.starts_with("not UTF-8") {
+            let found: Vec<_> = document.all(id).map(|node| node.at()).collect();
+            assert_eq!(&found, expected);
+            assert_eq!(document.get(id).unwrap().at(), expected[0]);
+        }
+    }
+    assert!(document.get("no such id").is_none());
+    for class in ["Element", "software_File", "x_Unknown"] {
+        let found: Vec<_> = document.of_class(class).map(|node| node.at()).collect();
+        let nodes = document.nodes().filter(|node| node.is(class));
+        assert_eq!(found, nodes.map(|node| node.at()).collect::<Vec<_>>());
+    }
+}
+
+/// The nodes of a JSON text, with only the last value of a repeated key.
+fn nodes_of(json: &[u8]) -> Vec<Tree> {
+    let whole = parse(json).unwrap();
+    let whole = parse(whole.json(JsonForm::Source, 0).as_bytes()).unwrap();
+    match whole.get("@graph") {
+        Some(graph) => match graph {
+            Tree::Array(nodes) => nodes.clone(),
+            _ => panic!(),
+        },
+        None => vec![whole],
+    }
+}
+
+#[test]
+fn what_is_read_is_written() {
+    for (name, bytes, document) in documents() {
+        let tree = parse(&bytes).unwrap();
+        for (form, indent) in [
+            (JsonForm::Source, 0),
+            (JsonForm::Source, 3),
+            (JsonForm::JavaScript, 0),
+            (JsonForm::JavaScript, 2),
+        ] {
+            assert_eq!(
+                write(&document, form, indent),
+                tree.json(form, indent),
+                "{name}"
+            );
+        }
+        let mut pieces = document.clone().into_json_pieces(&WriteOptions::default());
+        let mut out = Vec::new();
+        while pieces.next(&mut out, 500) {}
+        assert!(!pieces.next(&mut out, 500));
+        assert_eq!(String::from_utf8(out).unwrap(), source(&document), "{name}");
+    }
+}
+
+/// Each case stands in a node, in the root, and as the root.
+#[test]
+fn the_javascript_form_is_that_of_json_stringify_everywhere() {
+    for case in cases().iter().filter(|case| case.written.is_some()) {
+        let value = &case.input;
+        for json in [
+            format!(r#"{{"9":{value},"@graph":[{{"a":{value},"3":[{value}]}},{{"a":1}}],"0":1}}"#),
+            format!(r#"{{"type":{value},"3":{{"b":{value}}}}}"#),
+        ] {
+            let expected = parse(json.as_bytes()).unwrap();
+            for form in [JsonForm::Source, JsonForm::JavaScript] {
+                assert_eq!(
+                    write(&read(&json), form, 2),
+                    expected.json(form, 2),
+                    "{json}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_document_in_pieces_is_the_same_document() {
+    for (name, bytes, document) in documents() {
+        let mut reader = Reader::new();
+        for piece in bytes.chunks(7) {
+            reader.push(piece).unwrap();
+        }
+        let in_pieces = reader.finish().unwrap();
+        assert_eq!(source(&in_pieces), source(&document), "{name}");
+        assert_eq!(in_pieces.report(), document.report(), "{name}");
+    }
+}
+
+#[test]
+fn answers_are_those_of_a_walk() {
+    for (_, bytes, document) in documents() {
+        check(&document, &nodes_of(&bytes));
+    }
+    let mut maker = Maker(Random(20));
+    for _ in 0..600 {
+        let document = graph(&maker.nodes(12));
+        check(&document, &nodes_of(source(&document).as_bytes()));
+    }
+}
+
+#[test]
+fn a_root_without_a_graph_is_the_node() {
+    let json = r#"{"@context":"https://example.org","type":"Person","spdxId":"urn:a"}"#;
+    let document = read(json);
+    assert_eq!((document.len(), document.root_json()), (1, None));
+    assert!(document.get("urn:a").unwrap().is("Agent"));
+    assert_eq!(source(&document), json);
+    assert!(!document.report().standard_context);
+}
+
+#[test]
+fn what_is_no_document_is_an_error() {
+    let error = |json: &str| Document::from_slice(json.as_bytes()).unwrap_err();
+    for (json, expected) in [
+        ("[]", ReadError::RootNotObject),
+        ("3", ReadError::RootNotObject),
+        ("{}", ReadError::NoGraphOrType),
+        (r#"{"name":"x"}"#, ReadError::NoGraphOrType),
+        (r#"{"@graph":{}}"#, ReadError::GraphNotArray),
+        (r#"{"@graph":null}"#, ReadError::GraphNotArray),
+        (
+            r#"{"@graph":[{},{},"x"]}"#,
+            ReadError::NodeNotObject { position: 2 },
+        ),
+        (
+            r#"{"@graph":[{},[{}]]}"#,
+            ReadError::NodeNotObject { position: 1 },
+        ),
+        (r#"{"@graph":[],"@graph":[]}"#, ReadError::RepeatedRootKey),
+        (
+            r#"{"a":{"a":1},"@graph":[],"a":1}"#,
+            ReadError::RepeatedRootKey,
+        ),
+        (r#"{"@graph":[]"#, ReadError::Syntax { offset: 12 }),
+        (r#"{"@graph":[]}}"#, ReadError::Syntax { offset: 13 }),
+    ] {
+        assert_eq!(error(json), expected, "{json}");
+    }
+    let mut reader = Reader::new().max_bytes(5);
+    reader.push(b"{\"a\":").unwrap();
+    assert_eq!(
+        reader.push(b"1").unwrap_err(),
+        ReadError::TooLarge(Limit::InputBytes)
+    );
+    assert!(reader.push(b"1").is_err());
+    assert!(reader.finish().is_err());
+    struct Broken;
+    impl std::io::Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::ConnectionReset.into())
+        }
+    }
+    assert!(matches!(Document::read(Broken), Err(ReadError::Io(_))));
+}
+
+#[test]
+fn the_report_tells_what_was_lost() {
+    let json = b"{\"@context\":\"https://spdx.org/rdf/3.0.1/spdx-context.jsonld\",\"@graph\":[\
+        {\"a\":1,\"b\":{\"c\":1,\"c\":[2,{\"d\":0,\"d\":0,\"d\":3}]},\"a\":\"\xff\"},{\"x\":1e400}]}";
+    let document = Document::from_slice(json).unwrap();
+    let report = document.report();
+    assert_eq!((report.repeated_keys, report.inexact_numbers), (4, 1));
+    assert!(report.replaced_utf8 && report.standard_context);
+    let first = document.nth(0).unwrap().object();
+    assert_eq!(
+        first.to_string(),
+        "{\"a\":\"\u{fffd}\",\"b\":{\"c\":[2,{\"d\":3}]}}"
+    );
+    let context = r#"["https://spdx.org/rdf/3.0.1/spdx-context.jsonld",{"p":"urn:x"}]"#;
+    let document = read(&format!(r#"{{"@graph":[],"@context":{context}}}"#));
+    assert!(!document.report().standard_context);
+    assert_eq!(document.context_json(), Some(context));
+    assert!(Document::new().report().standard_context);
+    assert!(Document::new().is_empty());
+}
+
+#[test]
+fn the_class_is_the_most_telling_type() {
+    for (types, expected) in [
+        (r#""Person""#, Some("Person")),
+        (
+            r#"["Element","Artifact","software_File"]"#,
+            Some("software_File"),
+        ),
+        (r#"["x_New","Element"]"#, Some("Element")),
+        (r#"["x_New","x_Other"]"#, Some("x_New")),
+        ("[]", None),
+        ("3", None),
+    ] {
+        let document = graph(&[format!(r#"{{"type":{types}}}"#)]);
+        let class = document.nth(0).unwrap().class();
+        assert_eq!(class.map(|class| class.to_string()).as_deref(), expected);
+    }
+}
+
+#[test]
+fn texts_compare_by_content() {
+    let document =
+        graph(&[r#"{"spdxId":"a/b","name":"a/b","comment":"a/c","x":"a","y":"\ud800"}"#]);
+    let object = document.nth(0).unwrap().object();
+    let [id, name, comment, x, y] =
+        ["spdxId", "name", "comment", "x", "y"].map(|key| object.text(key).unwrap());
+    assert!(id == name && name < comment && x < id && id == "a/b" && id != "a/" && x < y);
+    let set = std::collections::HashSet::from([id, name, comment]);
+    assert_eq!(set.len(), 2);
+    assert_eq!(
+        (y.to_str(), y.as_parts(), &*y.to_string_lossy()),
+        (None, None, "\u{fffd}\u{fffd}\u{fffd}")
+    );
+}
+
+// Time in proportion to the size: with a square of it, each of these would take minutes.
+
+#[test]
+fn chains_and_trees_of_many_nodes_take_linear_time() {
+    const COUNT: usize = 100_000;
+    let relationship = |from: usize, to: String| {
+        format!(
+            r#"{{"type":"Relationship","spdxId":"urn:r{from}","from":"urn:{from}","to":[{to}]}}"#
+        )
+    };
+    let one = |to: usize| format!("\"urn:{to}\"");
+    let chain: Vec<_> = (0..COUNT).map(|n| relationship(n, one(n + 1))).collect();
+    let tree: Vec<_> = (0..COUNT).map(|n| relationship(n / 2, one(n))).collect();
+    let all: Vec<_> = (0..COUNT).map(one).collect();
+    let mut star: Vec<_> = (0..COUNT)
+        .map(|n| format!(r#"{{"spdxId":"urn:{n}","createdBy":["urn:0"]}}"#))
+        .collect();
+    star.push(relationship(0, all.join(",")));
+    let distinct: Vec<_> = (0..COUNT)
+        .map(|n| format!(r#"{{"spdxId":"p{n}/{n}","k{n}":1,"to":["urn:0"]}}"#))
+        .collect();
+    let repeated = vec![r#"{"spdxId":"urn:0","to":["urn:0"]}"#; COUNT];
+    let repeated: Vec<_> = repeated.into_iter().map(String::from).collect();
+    for nodes in [chain, tree, star, distinct, repeated] {
+        let document = graph(&nodes);
+        let links: usize = document.nodes().map(|node| node.links().count()).sum();
+        let known = document
+            .nodes()
+            .map(|node| node.referrers().count())
+            .sum::<usize>();
+        assert!(links >= COUNT && known <= links);
+        let json = source(&document);
+
+        assert_eq!(source(&read(&json)), json);
+    }
+}
+
+#[test]
+fn deep_values_take_no_stack_and_linear_time() {
+    // 1,990 levels, each with a repeated key, around many numbers.
+    let start = r#"{"a":0,"to":{"spdxId":"x"},"a":[1,"#.repeat(990);
+    let json = [
+        &start,
+        "0,".repeat(400_000).as_str(),
+        "0",
+        &"]}".repeat(990),
+    ]
+    .concat();
+    let document = graph(&[json]);
+    assert_eq!(document.report().repeated_keys, 990);
+    let node = document.nth(0).unwrap();
+    assert_eq!(node.links().count(), 990);
+    let mut value = node.object().get("a");
+    let mut depth = 0;
+    while let Some(Value::Array(items)) = value {
+        value = items.iter().last();
+        depth += 1;
+        if let Some(Value::Object(object)) = value {
+            value = object.get("a");
+        }
+    }
+    assert_eq!(depth, 990);
+    assert_eq!(source(&read(&source(&document))), source(&document));
+}

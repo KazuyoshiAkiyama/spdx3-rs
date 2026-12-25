@@ -57,7 +57,7 @@ pub fn escape_stop(bytes: &[u8], from: usize) -> usize {
 }
 
 /// Longer needles are found by `find_long`, because `find_text` may compare the whole needle at each place.
-const LONG_NEEDLE: usize = 64;
+pub const LONG_NEEDLE: usize = 64;
 
 /// The first place from `from` on that holds `needle`, with ASCII letters equal in both cases. `needle` is not empty.
 pub fn find_text(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {

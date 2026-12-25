@@ -5,12 +5,13 @@
 
 use std::hash::{DefaultHasher, Hasher};
 
+use crate::column::MAX;
 use crate::read::{Limit, ReadError};
 
-const MAX_STRINGS: usize = 0x1fff_ffff;
 const MAX_BYTES: usize = u32::MAX as usize;
 
 /// Distinct pairs of a string and a word beside it. Their codes count up from 0 in the order of the first use.
+#[derive(Clone)]
 pub struct Interner {
     /// Has read the seed.
     seeded: DefaultHasher,
@@ -37,7 +38,7 @@ impl Interner {
             besides: Vec::new(),
             hashes: Vec::new(),
             table: vec![0; 1024],
-            max_strings: MAX_STRINGS,
+            max_strings: MAX,
             max_bytes: MAX_BYTES,
         }
     }
@@ -55,12 +56,15 @@ impl Interner {
         self.besides[code as usize]
     }
 
-    /// The code of the pair, which is new if the pair is. After an error nothing has changed.
-    pub fn code(&mut self, text: &[u8], beside: u32) -> Result<u32, ReadError> {
+    fn hash(&self, text: &[u8], beside: u32) -> u32 {
         let mut hasher = self.seeded.clone();
         hasher.write_u32(beside);
         hasher.write(text);
-        let hash = hasher.finish() as u32;
+        hasher.finish() as u32
+    }
+
+    /// The code of the pair, or the free place in the table where it belongs.
+    fn search(&self, hash: u32, text: &[u8], beside: u32) -> Result<u32, usize> {
         let mask = self.table.len() - 1;
         let mut at = hash as usize & mask;
         while self.table[at] != 0 {
@@ -73,6 +77,21 @@ impl Interner {
             }
             at = (at + 1) & mask;
         }
+        Err(at)
+    }
+
+    /// The code of the pair, if it has one.
+    pub fn find(&self, text: &[u8], beside: u32) -> Option<u32> {
+        self.search(self.hash(text, beside), text, beside).ok()
+    }
+
+    /// The code of the pair, which is new if the pair is. After an error nothing has changed.
+    pub fn code(&mut self, text: &[u8], beside: u32) -> Result<u32, ReadError> {
+        let hash = self.hash(text, beside);
+        let at = match self.search(hash, text, beside) {
+            Ok(code) => return Ok(code),
+            Err(at) => at,
+        };
         if self.len() == self.max_strings {
             return Err(ReadError::TooLarge(Limit::Strings));
         }
@@ -91,6 +110,11 @@ impl Interner {
             self.grow();
         }
         Ok(self.len() as u32 - 1)
+    }
+
+    /// The bytes of all strings, where each starts and the last one ends, and the words beside them.
+    pub fn into_parts(self) -> (Vec<u8>, Vec<u32>, Vec<u32>) {
+        (self.bytes, self.starts, self.besides)
     }
 
     fn grow(&mut self) {

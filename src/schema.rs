@@ -30,6 +30,13 @@ pub fn is_subclass(class: &str, of: &str) -> bool {
     std::iter::successors(Some(class), parent).any(|class| class == of)
 }
 
+/// Whether SPDX defines the class.
+pub(crate) fn is_known(class: &str) -> bool {
+    CLASSES
+        .binary_search_by_key(&class, |&(name, _)| name)
+        .is_ok()
+}
+
 /// Whether the strings under the property `key` are ids of other objects.
 ///
 /// ```

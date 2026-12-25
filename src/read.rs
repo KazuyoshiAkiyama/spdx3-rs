@@ -4,6 +4,7 @@
 //! Reads JSON that arrives in pieces and hands it on as events.
 
 use std::borrow::Cow;
+use std::fmt;
 
 use crate::block;
 use crate::number;
@@ -11,23 +12,90 @@ use crate::number;
 /// Objects and arrays inside each other, the root included.
 pub const MAX_DEPTH: usize = 2000;
 
-#[derive(Debug, PartialEq)]
+/// Why a text is not read as an SPDX 3 document.
+#[derive(Debug)]
+#[non_exhaustive]
 pub enum ReadError {
-    /// `offset`: the token that does not fit there, the wrong character or escape in a string, or the end of the input.
+    /// The input could not be read.
+    Io(std::io::Error),
+    /// The text is not JSON.
     Syntax {
+        /// The place in bytes of the token that does not fit there, of the wrong character or escape in a string, or of the end of the input.
         offset: u64,
     },
-    /// `offset`: the bracket that opens one level too many.
+    /// The JSON value is not an object.
+    RootNotObject,
+    /// `@graph` is not an array.
+    GraphNotArray,
+    /// The root has neither `@graph` nor `type`.
+    NoGraphOrType,
+    /// The root has a key twice.
+    RepeatedRootKey,
+    /// An item of `@graph` is not an object.
+    NodeNotObject {
+        /// The place of the item in `@graph`, from 0 on.
+        position: u64,
+    },
+    /// More than 2,000 objects and arrays lie inside each other.
     TooDeep {
+        /// The place in bytes of the bracket that opens one level too many.
         offset: u64,
     },
+    /// The input is past a limit of this library, or past [`Reader::max_bytes`](crate::Reader::max_bytes).
     TooLarge(Limit),
 }
 
-#[derive(Debug, PartialEq)]
+/// The limit that an input is past.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Limit {
+    /// The bytes that [`Reader::max_bytes`](crate::Reader::max_bytes) allows.
+    InputBytes,
+    /// 268,435,455 nodes.
+    Nodes,
+    /// 268,435,455 different ids, or as many different other strings and numbers.
     Strings,
+    /// 4 GiB of different ids, or of different other strings and numbers. Where addresses have 32 bits, the memory ends before.
     TextBytes,
+    /// 268,435,455 values.
+    Values,
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReadError::Io(error) => write!(f, "the input could not be read: {error}"),
+            ReadError::Syntax { offset } => write!(f, "not JSON at byte {offset}"),
+            ReadError::RootNotObject => f.write_str("the JSON value is not an object"),
+            ReadError::GraphNotArray => f.write_str("@graph is not an array"),
+            ReadError::NoGraphOrType => f.write_str("the root has neither @graph nor type"),
+            ReadError::RepeatedRootKey => f.write_str("the root has a key twice"),
+            ReadError::NodeNotObject { position } => {
+                write!(f, "item {position} of @graph is not an object")
+            }
+            ReadError::TooDeep { offset } => {
+                write!(f, "more than {MAX_DEPTH} levels at byte {offset}")
+            }
+            ReadError::TooLarge(limit) => write!(f, "past the limit of {limit:?}"),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ReadError::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// `std::io::Error` has no `PartialEq`.
+#[cfg(test)]
+impl PartialEq for ReadError {
+    fn eq(&self, other: &ReadError) -> bool {
+        format!("{self:?}") == format!("{other:?}")
+    }
 }
 
 /// The parts of a JSON text in its order. Strings and keys are UTF-8, except that a lone surrogate is 3 bytes in the same scheme.
@@ -38,7 +106,8 @@ pub enum Event<'a> {
     StartArray,
     EndArray,
     Key(&'a [u8]),
-    Text(&'a [u8]),
+    /// In two parts, of which the parser leaves the second one empty.
+    Text(&'a [u8], &'a [u8]),
     /// The text of the number in the input.
     Number(&'a str),
     Bool(bool),
@@ -98,6 +167,8 @@ pub struct Parser {
     /// The bytes of a byte order mark that may still come.
     mark: &'static [u8],
     next: Next,
+    /// The levels around the text.
+    depth: usize,
     open: Vec<Container>,
     /// The start of a token that the last piece cut.
     pending: Vec<u8>,
@@ -108,7 +179,13 @@ pub struct Parser {
 
 impl Parser {
     pub fn new() -> Parser {
+        Parser::at_depth(0)
+    }
+
+    /// For a text that will stand inside `depth` objects and arrays.
+    pub fn at_depth(depth: usize) -> Parser {
         Parser {
+            depth,
             before: 0,
             mark: BYTE_ORDER_MARK,
             next: Next::Value,
@@ -171,7 +248,7 @@ impl Parser {
                     continue;
                 }
                 (Next::Value | Next::ValueOrEnd, b'{' | b'[') => {
-                    if self.open.len() == MAX_DEPTH {
+                    if self.depth + self.open.len() == MAX_DEPTH {
                         return Err(ReadError::TooDeep { offset });
                     }
                     let (container, next, event) = if byte == b'{' {
@@ -303,7 +380,7 @@ impl Parser {
             to.event(Event::Key(text))
         } else {
             self.next = self.after_value();
-            to.event(Event::Text(text))
+            to.event(Event::Text(text, b""))
         }
     }
 }
@@ -383,7 +460,7 @@ mod tests {
         fn event(&mut self, event: Event<'_>) -> Result<(), ReadError> {
             let line = match event {
                 Event::Key(text) => format!("key {}", text.escape_ascii()),
-                Event::Text(text) => format!("text {}", text.escape_ascii()),
+                Event::Text(text, _) => format!("text {}", text.escape_ascii()),
                 Event::Number(text) => format!("number {text}"),
                 other => format!("{other:?}"),
             };
@@ -577,7 +654,7 @@ mod tests {
             fn event(&mut self, event: Event<'_>) -> Result<(), ReadError> {
                 self.0 += match event {
                     Event::Number(text) => text.len(),
-                    Event::Text(text) => text.len(),
+                    Event::Text(text, _) => text.len(),
                     _ => 1,
                 };
                 Ok(())
