@@ -142,14 +142,17 @@ mod tests {
     }
 
     #[test]
-    fn the_codes_do_not_depend_on_the_seed() {
-        let codes = |seed| -> Vec<_> {
-            let mut codes = Interner::new(seed);
-            (0..3_000u32)
-                .map(|n| codes.code(&(n * n % 1_009).to_le_bytes(), 0))
-                .collect()
+    fn the_hashes_depend_on_the_seed_and_the_codes_do_not() {
+        let codes = |seed| {
+            let mut interner = Interner::new(seed);
+            let codes: Vec<_> = (0..3_000u32)
+                .map(|n| interner.code(&(n * n % 1_009).to_le_bytes(), 0))
+                .collect();
+            (codes, interner.hashes)
         };
-        assert_eq!(codes(1), codes(2));
+        let ((codes_1, hashes_1), (codes_2, hashes_2)) = (codes(1), codes(2));
+        assert_eq!(codes_1, codes_2);
+        assert_ne!(hashes_1, hashes_2);
     }
 
     #[test]
