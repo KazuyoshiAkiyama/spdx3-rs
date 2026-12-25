@@ -190,11 +190,12 @@ impl<'a> Input<'a> {
     fn strings(&mut self, most: usize) -> Read<(Strings, usize)> {
         let count = self.count(STRINGS)?;
         let mut lengths = Input(self.0);
+        let mut total = 0;
         for _ in 0..count {
-            self.number()?;
+            total = (self.number()? >> 1).saturating_add(total);
         }
         let mut starts = Packer::new();
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(self.0.len().min(total as usize));
         let mut longest = 0;
         for _ in 0..count {
             starts.push(bytes.len() as u32);
