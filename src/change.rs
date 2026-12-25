@@ -391,6 +391,7 @@ impl Document {
                         self.check_depth(node.top(), read.node_depth())?;
                     }
                 }
+                self.keys.add_names(&read.keys)?;
                 self.root = read.root;
                 return Ok(());
             }

@@ -861,7 +861,8 @@ fn limited(more: usize) -> Vec<(Limit, String, String)> {
     // Up to the last name.
     let until = |node: String| (node[..=node.rfind(",\"").unwrap()].to_string(), node);
     let (before_property, properties) = until(object_of("k", PROPERTIES + more));
-    let (before_name, names) = until(names(NAMES + more));
+    // `@graph` is a name too.
+    let (before_name, names) = until(names(NAMES - 1 + more));
     vec![
         text(Limit::StringBytes, r#"{"a":"#, STRING_BYTES, "}"),
         text(Limit::IdBytes, r#"{"spdxId":"#, ID_BYTES, "}"),
@@ -987,7 +988,7 @@ fn a_change_refuses_a_document_past_a_limit() {
                 (0..=more).for_each(|n| _ = change.set(at, &format!("new{n}"), "1"));
             },
         ),
-        (Limit::Names, names(NAMES - 1), |change, at, more| {
+        (Limit::Names, names(NAMES - 2), |change, at, more| {
             (0..=more).for_each(|n| _ = change.insert(at, &format!("new{n}"), "1"));
         }),
         (Limit::Nodes, "{}".into(), |change, _, more| {
@@ -1023,9 +1024,42 @@ fn a_change_refuses_a_document_past_a_limit() {
     assert!(error.unwrap_err().to_string().contains("256 properties"));
 }
 
+/// Those of the root stand before and behind the nodes. One that both have counts once.
+#[test]
+fn the_names_of_the_root_and_the_nodes_count_together() {
+    let root = r#"{"x":1,"@graph":[],"a":1,"y":1}"#;
+    let json = |count| root.replace("[]", &format!("[{}]", names(count)));
+    let most = json(NAMES - 3);
+    let more = json(NAMES - 2);
+    let error = past(Limit::Names, more.rfind("\"y\"").unwrap());
+    assert_eq!(Document::from_slice(more.as_bytes()).unwrap_err(), error);
+
+    let mut document = read(&most);
+    let image = document.to_image();
+    assert_eq!(source(&Document::from_image(&image).unwrap()), most);
+    let at = image.windows(3).position(|part| part == b"\"x\"").unwrap();
+    let mut damaged = image.clone();
+    damaged[at + 1] = b'z';
+    let error = Document::from_image(&damaged).unwrap_err();
+    assert_eq!(error, ImageError::Damaged);
+
+    let new_root = |json: &str| Change::new().root(json).clone();
+    let known = r#"{"@graph":[],"last0":1}"#;
+    let mut undo = document.apply(new_root(known)).unwrap();
+    // `x` and `y` still count, until the document is read again.
+    let refused = document.apply(new_root(r#"{"@graph":[],"z":1}"#));
+    let is_right = |limit| limit == Limit::Names;
+    assert!(matches!(refused, Err(EditError::TooLarge { limit, .. }) if is_right(limit)));
+    let mut copy = read(&source(&document));
+    copy.apply(new_root(r#"{"@graph":[],"z":1}"#)).unwrap();
+    document.revert(&mut undo).unwrap();
+    assert_eq!(source(&document), most);
+    assert_eq!(document.to_image(), image);
+}
+
 #[test]
 fn to_unset_what_is_not_there_is_never_past_a_limit() {
-    let mut document = graph(&[names(NAMES), "{}".into()]);
+    let mut document = graph(&[names(NAMES - 1), "{}".into()]);
     let json = source(&document);
     for key in ["a", "new", &"x".repeat(NAME_BYTES + 1)] {
         let node = NodeId::from(1);
@@ -1070,7 +1104,12 @@ fn an_image_cannot_get_past_a_limit() {
         ] {
             // With a point, because digits alone would be written as a hash.
             let text = ["1.", &"1".repeat(limit - below - 2)].concat();
-            let string = |text: &str| [number(text.len() * 2), text.into()].concat();
+            // The lengths of all names stand before the names.
+            let between = if limit == NAME_BYTES { "@graph" } else { "" };
+            let string = |text: &str| {
+                let length = number(text.len() * 2);
+                [&length, between.as_bytes(), text.as_bytes()].concat()
+            };
             let image = graph(&[[start, &text, end].concat()]).to_image();
             let longer = string(&format!("{text}1"));
             check(is_past, replace(&image, &string(&text), &longer));
@@ -1090,7 +1129,8 @@ fn an_image_cannot_get_past_a_limit() {
         let nulls = object_of("k", count).replace(":1", ":null");
         let image = graph(&[nulls.as_str(), r#"{"new":null}"#]).to_image();
         let shape = |count: usize| -> Vec<u8> {
-            let keys = (0..count).flat_map(number);
+            // `@graph` has the number 0.
+            let keys = (1..=count).flat_map(number);
             number(count).into_iter().chain(keys).collect()
         };
         let image = replace(&image, &shape(count), &shape(count + 1));
@@ -1100,8 +1140,9 @@ fn an_image_cannot_get_past_a_limit() {
         );
 
         let count = NAMES - below;
-        let image = graph(&[names(count)]).to_image();
-        let start = |count| [number(count), vec![2]].concat();
+        let image = graph(&[names(count - 1)]).to_image();
+        // The lengths of `@graph` and `a`, times 2.
+        let start = |count| [number(count), vec![12, 2]].concat();
         let image = replace(&image, &start(count), &[start(count + 1), vec![2]].concat());
         check(is_past, replace(&image, b"a0_0", b"az0_0"));
 
@@ -1120,10 +1161,10 @@ fn a_document_at_all_limits_works() {
         .filter(|(limit, ..)| ![Limit::Properties, Limit::NameBytes, Limit::Names].contains(limit))
         .map(|(.., node)| node)
         .collect();
-    // With `a`, `spdxId`, `@id`, `to` and the long one, as many names as there can be.
+    // With `spdxId`, `@id`, `to`, the long one and those of the root, as many names as there can be.
     let long = "n".repeat(NAME_BYTES);
     nodes.push(format!(r#"{{"spdxId":"urn:a","to":["urn:a"],"{long}":1}}"#));
-    nodes.push(names(NAMES - 4));
+    nodes.push(names(NAMES - 4 - PROPERTIES));
     let root = object_of("k", PROPERTIES - 1).replace('}', "");
     let known = nodes.len();
     let mut json = format!(r#"{root},"@graph":[{}"#, nodes.join(","));

@@ -28,7 +28,7 @@ pub const NUMBER_CHARS: usize = 64;
 /// This also refuses a document whose `@context` is the official context as an object, which has 257 terms. SPDX 3.0.1 and its JSON schema ask for the URL of the context there.
 pub const PROPERTIES: usize = 256;
 
-/// Different names of properties in all nodes together, and as many in the root beside `@graph`. What changes brought counts too, also after it was taken back.
+/// Different names of properties in the whole document, those of the root and `@graph` itself included. A name that a change brought, replaced or took away counts on, also after [`Document::revert`](crate::Document::revert).
 pub const NAMES: usize = 4_096;
 
 /// Nodes, also those that were removed or taken back.

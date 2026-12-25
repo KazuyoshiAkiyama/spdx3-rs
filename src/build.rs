@@ -87,6 +87,11 @@ impl Keys {
         self.names.len()
     }
 
+    /// Takes in the names of other keys, but not their shapes.
+    pub fn add_names(&mut self, other: &Keys) -> Result<(), Limit> {
+        (0..other.len() as u32).try_for_each(|key| self.code(other.bytes(key)).map(drop))
+    }
+
     pub fn find(&self, name: &str) -> Option<u32> {
         self.names.find(name.as_bytes(), 0)
     }
@@ -525,6 +530,13 @@ struct RootBuilder {
     nodes: Builder,
 }
 
+impl RootBuilder {
+    /// The names of the root and of the nodes count together, so both use one table.
+    fn swap_keys(&mut self) {
+        std::mem::swap(&mut self.root.codes.keys, &mut self.nodes.codes.keys);
+    }
+}
+
 impl Consumer for RootBuilder {
     fn event(&mut self, event: Event<'_>, offset: u64) -> Result<(), ReadError> {
         let past = |limit| ReadError::TooLarge { limit, offset };
@@ -541,6 +553,7 @@ impl Consumer for RootBuilder {
             (At::GraphKey, Event::StartArray) => {
                 self.at = At::Graph;
                 self.has_graph = true;
+                self.swap_keys();
             }
             (At::GraphKey, _) => return Err(ReadError::GraphNotArray),
             (At::Graph, event) if self.nodes.value.depth() > 0 => {
@@ -550,7 +563,10 @@ impl Consumer for RootBuilder {
                 return Err(past(Limit::Nodes));
             }
             (At::Graph, Event::StartObject) => return self.nodes.event(event).map_err(past),
-            (At::Graph, Event::EndArray) => self.at = At::Root,
+            (At::Graph, Event::EndArray) => {
+                self.at = At::Root;
+                self.swap_keys();
+            }
             (At::Graph, _) => {
                 let position = self.nodes.group_of.len() as u64;
                 return Err(ReadError::NodeNotObject { position });
@@ -649,13 +665,14 @@ impl Reader {
         let counts = self.parser.finish(&mut self.builder)?;
         let RootBuilder {
             root,
-            nodes,
+            mut nodes,
             has_graph,
             ..
         } = self.builder;
         let repeated_keys = root.repeated_keys + nodes.repeated_keys;
         let mut document = root.finish();
         if has_graph {
+            nodes.codes.keys = document.keys.clone();
             let root = Root::new(document);
             document = nodes.finish();
             document.root = Some(Arc::new(root));

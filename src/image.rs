@@ -484,6 +484,7 @@ impl Document {
         if root.count == 1 {
             let read = Document::from_slice(root.get(0)).map_err(|_| ImageError::Damaged)?;
             check(read.is_empty() && read.root.is_some())?;
+            check(document.keys.add_names(&read.keys).is_ok())?;
             document.root = read.root;
         } else {
             // Without a root, the document is its one node.
