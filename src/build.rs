@@ -9,19 +9,20 @@ use std::sync::{Arc, OnceLock};
 
 use crate::column::Column;
 use crate::intern::Interner;
-use crate::limits::{NODES, VALUES};
+use crate::limits::{ID_BYTES, NAME_BYTES, NAMES, NODES, PROPERTIES, VALUES};
 use crate::read::{Consumer, Event, Limit, Parser, ReadError};
 use crate::schema;
 use crate::store::*;
 use crate::write::{JsonForm, WriteOptions, array_index, key_order};
 
 /// What a key says about the value under it.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub enum Role {
     Type,
     /// `spdxId` or `@id`: the id of the object.
     Id,
     Reference,
+    #[default]
     Other,
 }
 
@@ -59,7 +60,13 @@ impl Keys {
         }
     }
 
-    pub fn code(&mut self, name: &[u8]) -> Result<u32, ReadError> {
+    pub fn code(&mut self, name: &[u8]) -> Result<u32, Limit> {
+        if name.len() > NAME_BYTES {
+            return Err(Limit::NameBytes);
+        }
+        if self.len() == NAMES && self.names.find(name, 0).is_none() {
+            return Err(Limit::Names);
+        }
         let code = self.names.code(name, 0)?;
         if code as usize == self.roles.len() {
             let text = String::from_utf8_lossy(name);
@@ -100,7 +107,10 @@ impl Keys {
     }
 
     /// The code of a list of keys, each as 4 bytes.
-    pub fn shape(&mut self, keys: &[u8]) -> Result<u32, ReadError> {
+    pub fn shape(&mut self, keys: &[u8]) -> Result<u32, Limit> {
+        if keys.len() > 4 * PROPERTIES {
+            return Err(Limit::Properties);
+        }
         let shape = self.shapes.code(keys, 0)?;
         if shape as usize == self.facts.len() {
             let mut keys: Vec<_> = keys_of(keys).collect();
@@ -156,8 +166,8 @@ pub fn keys_of(shape: &[u8]) -> impl ExactSizeIterator<Item = u32> {
 pub trait Codes {
     fn keys(&mut self) -> &mut Keys;
     /// For strings that are no ids, for numbers, and for true and false.
-    fn text(&mut self, text: &[u8]) -> Result<u32, ReadError>;
-    fn id(&mut self, text: &[u8]) -> Result<u32, ReadError>;
+    fn text(&mut self, text: &[u8]) -> Result<u32, Limit>;
+    fn id(&mut self, text: &[u8]) -> Result<u32, Limit>;
 }
 
 /// One JSON value as cells, in the order of the text. The cell of an object or an array is followed by the number of its cells.
@@ -167,8 +177,8 @@ pub struct Cells {
     open: Vec<Open>,
     /// The keys of the open objects, each as 4 bytes.
     keys: Vec<u8>,
-    /// The strings after the last key are ids.
-    holds_ids: bool,
+    /// What the last key says about the values after it.
+    role: Role,
     /// Some object has a key twice.
     repeats: bool,
 }
@@ -179,14 +189,14 @@ struct Open {
     /// Where its keys start in `keys`, or None for an array.
     keys: Option<usize>,
     items: u32,
-    holds_ids: bool,
+    role: Role,
 }
 
 impl Cells {
     /// For the value of a property.
     pub fn under(role: Role) -> Cells {
         Cells {
-            holds_ids: role.holds_ids(),
+            role,
             ..Cells::default()
         }
     }
@@ -196,14 +206,18 @@ impl Cells {
     }
 
     /// Whether the value is whole after this event.
-    pub fn event(&mut self, event: Event<'_>, codes: &mut impl Codes) -> Result<bool, ReadError> {
+    pub fn event(&mut self, event: Event<'_>, codes: &mut impl Codes) -> Result<bool, Limit> {
         if self.cells.len() > VALUES {
-            return Err(ReadError::TooLarge(Limit::Values));
+            return Err(Limit::Values);
         }
         let word = match event {
             Event::Key(name) => {
+                let from = self.open.last().and_then(|open| open.keys);
+                if from.is_some_and(|from| self.keys.len() - from == 4 * PROPERTIES) {
+                    return Err(Limit::Properties);
+                }
                 let key = codes.keys().code(name)?;
-                self.holds_ids = codes.keys().role(key).holds_ids();
+                self.role = codes.keys().role(key);
                 self.keys.extend(key.to_le_bytes());
                 return Ok(false);
             }
@@ -223,10 +237,13 @@ impl Cells {
                     }
                 };
                 self.cells[open.at + 1] = (self.cells.len() - open.at) as u32;
-                self.holds_ids = open.holds_ids;
+                self.role = open.role;
                 return Ok(self.open.is_empty());
             }
-            Event::Text(text) if self.holds_ids => cell(ID, codes.id(text)?),
+            Event::Text(text) if self.role == Role::Id && text.len() > ID_BYTES => {
+                return Err(Limit::IdBytes);
+            }
+            Event::Text(text) if self.role.holds_ids() => cell(ID, codes.id(text)?),
             Event::Text(text) => cell(TEXT, codes.text(text)?),
             Event::Number(text) => cell(LITERAL, codes.text(text.as_bytes())?),
             Event::Bool(value) => {
@@ -245,8 +262,12 @@ impl Cells {
             at: self.cells.len(),
             keys,
             items: 0,
-            holds_ids: self.holds_ids,
+            role: self.role,
         });
+        if self.role == Role::Id {
+            // What stands deeper is not the id of the object.
+            self.role = Role::Reference;
+        }
         self.cells.extend([0, 0]);
         false
     }
@@ -258,7 +279,7 @@ impl Cells {
     }
 
     /// Of a repeated key only the last value stays, at the place of the first. Gives the number of values that went.
-    pub fn drop_repeats(&mut self, keys: &mut Keys) -> Result<u64, ReadError> {
+    pub fn drop_repeats(&mut self, keys: &mut Keys) -> Result<u64, Limit> {
         if !std::mem::take(&mut self.repeats) {
             return Ok(0);
         }
@@ -314,11 +335,11 @@ impl Codes for Interners {
         &mut self.keys
     }
 
-    fn text(&mut self, text: &[u8]) -> Result<u32, ReadError> {
+    fn text(&mut self, text: &[u8]) -> Result<u32, Limit> {
         self.texts.code(text, 0)
     }
 
-    fn id(&mut self, text: &[u8]) -> Result<u32, ReadError> {
+    fn id(&mut self, text: &[u8]) -> Result<u32, Limit> {
         let (prefix, tail) = text.split_at(prefix_length(text));
         if self.last_prefix as usize == self.prefixes.len()
             || self.prefixes.text(self.last_prefix) != prefix
@@ -368,7 +389,7 @@ impl Builder {
     }
 
     /// Takes the events of nodes, one node after the other.
-    fn event(&mut self, event: Event<'_>) -> Result<(), ReadError> {
+    fn event(&mut self, event: Event<'_>) -> Result<(), Limit> {
         if self.value.event(event, &mut self.codes)? {
             self.repeated_keys += self.value.drop_repeats(&mut self.codes.keys)?;
             self.add_node()?;
@@ -377,7 +398,7 @@ impl Builder {
         Ok(())
     }
 
-    fn add_node(&mut self) -> Result<(), ReadError> {
+    fn add_node(&mut self) -> Result<(), Limit> {
         let cells = &self.value.cells;
         let first = self.leaves.len();
         self.pattern.clear();
@@ -405,12 +426,9 @@ impl Builder {
             }
             at = end;
         }
-        if self.group_of.len() == NODES {
-            return Err(ReadError::TooLarge(Limit::Nodes));
-        }
         self.cells += cells.len();
         if self.cells > VALUES {
-            return Err(ReadError::TooLarge(Limit::Values));
+            return Err(Limit::Values);
         }
         let group = self.patterns.code(&self.pattern, 0)?;
         if group as usize == self.widths.len() {
@@ -506,7 +524,8 @@ struct RootBuilder {
 }
 
 impl Consumer for RootBuilder {
-    fn event(&mut self, event: Event<'_>) -> Result<(), ReadError> {
+    fn event(&mut self, event: Event<'_>, offset: u64) -> Result<(), ReadError> {
+        let past = |limit| ReadError::TooLarge { limit, offset };
         match (self.at, event) {
             (At::Start, Event::StartObject) => self.at = At::Root,
             (At::Start, _) => return Err(ReadError::RootNotObject),
@@ -522,8 +541,13 @@ impl Consumer for RootBuilder {
                 self.has_graph = true;
             }
             (At::GraphKey, _) => return Err(ReadError::GraphNotArray),
-            (At::Graph, event) if self.nodes.value.depth() > 0 => return self.nodes.event(event),
-            (At::Graph, Event::StartObject) => return self.nodes.event(event),
+            (At::Graph, event) if self.nodes.value.depth() > 0 => {
+                return self.nodes.event(event).map_err(past);
+            }
+            (At::Graph, Event::StartObject) if self.nodes.group_of.len() == NODES => {
+                return Err(past(Limit::Nodes));
+            }
+            (At::Graph, Event::StartObject) => return self.nodes.event(event).map_err(past),
             (At::Graph, Event::EndArray) => self.at = At::Root,
             (At::Graph, _) => {
                 let position = self.nodes.group_of.len() as u64;
@@ -541,7 +565,7 @@ impl Consumer for RootBuilder {
                 return Err(ReadError::NoGraphOrType);
             }
         }
-        self.root.event(event)
+        self.root.event(event).map_err(past)
     }
 }
 
@@ -606,7 +630,10 @@ impl Reader {
         }
         self.bytes += chunk.len() as u64;
         let read = if self.bytes > self.max_bytes {
-            Err(ReadError::TooLarge(Limit::InputBytes))
+            Err(ReadError::TooLarge {
+                limit: Limit::InputBytes,
+                offset: self.max_bytes,
+            })
         } else {
             self.parser.push(chunk, &mut self.builder)
         };

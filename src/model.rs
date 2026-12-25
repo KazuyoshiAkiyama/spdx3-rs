@@ -116,7 +116,7 @@ impl Builder {
 }
 
 impl Consumer for Builder {
-    fn event(&mut self, event: Event<'_>) -> Result<(), ReadError> {
+    fn event(&mut self, event: Event<'_>, _: u64) -> Result<(), ReadError> {
         let key = std::mem::take(&mut self.key);
         match event {
             Event::StartObject => self.open.push((key, Tree::Object(Vec::new()))),

@@ -7,7 +7,7 @@ use std::hash::{BuildHasher, DefaultHasher, Hasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::limits::{STRINGS, TEXT_BYTES};
-use crate::read::{Limit, ReadError};
+use crate::read::Limit;
 
 static SEED: AtomicU64 = AtomicU64::new(0);
 
@@ -134,19 +134,19 @@ impl Interner {
     }
 
     /// The code of the pair, which is new if the pair is. After an error nothing has changed.
-    pub fn code(&mut self, text: &[u8], beside: u32) -> Result<u32, ReadError> {
+    pub fn code(&mut self, text: &[u8], beside: u32) -> Result<u32, Limit> {
         let hash = self.table.hash(text, beside);
         if let Some(code) = self.search(hash, text, beside) {
             return Ok(code);
         }
         if self.len() == self.max_strings {
-            return Err(ReadError::TooLarge(Limit::Strings));
+            return Err(Limit::Strings);
         }
         // Where addresses have 32 bits, the memory ends before `max_bytes`.
         if text.len() > self.max_bytes - self.bytes.len()
             || self.bytes.try_reserve(text.len()).is_err()
         {
-            return Err(ReadError::TooLarge(Limit::TextBytes));
+            return Err(Limit::TextBytes);
         }
         self.bytes.extend_from_slice(text);
         self.starts.push(self.bytes.len() as u32);
@@ -240,12 +240,12 @@ mod tests {
             ..Interner::new()
         };
         assert_eq!(codes.code(b"123456", 0), Ok(0));
-        let too_long = Err(ReadError::TooLarge(Limit::TextBytes));
+        let too_long = Err(Limit::TextBytes);
         assert_eq!(codes.code(b"abcde", 0), too_long);
         assert_eq!(codes.code(b"abcd", 0), Ok(1));
         assert_eq!(codes.code(b"a", 0), too_long);
         assert_eq!(codes.code(b"", 0), Ok(2));
-        assert_eq!(codes.code(b"", 1), Err(ReadError::TooLarge(Limit::Strings)));
+        assert_eq!(codes.code(b"", 1), Err(Limit::Strings));
         assert_eq!(codes.code(b"123456", 0), Ok(0));
         assert_eq!(
             [0, 1, 2].map(|code| codes.text(code)),

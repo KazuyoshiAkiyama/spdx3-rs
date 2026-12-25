@@ -4,7 +4,7 @@
 //! The public API against the model of `model.rs`.
 
 use crate::cases::{cases, fixtures};
-use crate::limits::{DEPTH, TEXT_BYTES, VALUES};
+use crate::limits::*;
 use crate::model::{Maker, Tree, check, id_of, nodes_of, parse, text};
 use crate::random::Random;
 use crate::schema::is_reference;
@@ -197,7 +197,10 @@ fn what_is_no_document_is_an_error() {
     reader.push(b"{\"a\":").unwrap();
     assert_eq!(
         reader.push(b"1").unwrap_err(),
-        ReadError::TooLarge(Limit::InputBytes)
+        ReadError::TooLarge {
+            limit: Limit::InputBytes,
+            offset: 5
+        }
     );
     assert_eq!(reader.push(b"1"), Err(ReadError::Failed));
     assert_eq!(reader.finish().unwrap_err(), ReadError::Failed);
@@ -567,7 +570,10 @@ fn an_edit_cannot_nest_deeper_than_the_reader_allows() {
         assert!(matches!(
             document.apply(change),
             Err(EditError::Json {
-                error: ReadError::TooDeep { .. },
+                error: ReadError::TooLarge {
+                    limit: Limit::Depth,
+                    ..
+                },
                 ..
             })
         ));
@@ -599,8 +605,8 @@ fn a_value_that_moves_deeper_stays_within_the_limit() {
             edit(&mut change, document.nth(0).unwrap().at());
             match document.apply(change) {
                 Ok(_) => assert!(is_right),
-                Err(EditError::Json { error, .. }) => {
-                    assert!(!is_right && matches!(error, ReadError::TooDeep { .. }));
+                Err(EditError::TooLarge { limit, .. }) => {
+                    assert!(!is_right && limit == Limit::Depth);
                     assert_eq!(source(&document), json);
                 }
                 Err(error) => panic!("{error}"),
@@ -621,7 +627,7 @@ fn what_an_image_cannot_hold_is_an_error_of_the_edit() {
     for (cells, refused) in [(VALUES - 5, true), (VALUES - 6, false)] {
         document.cells = cells;
         let is_refused = match document.apply(append()) {
-            Err(EditError::Json { error, .. }) => error == ReadError::TooLarge(Limit::Values),
+            Err(EditError::TooLarge { limit, .. }) => limit == Limit::Values,
             _ => false,
         };
         assert_eq!(is_refused, refused);
@@ -645,7 +651,8 @@ fn the_strings_of_all_changes_count_against_the_limit_of_bytes() {
             Ok(_) => assert!(fits, "{json}"),
             Err(EditError::Json { error, .. }) => {
                 assert!(!fits, "{json}");
-                assert_eq!(error, ReadError::TooLarge(Limit::TextBytes));
+                let (limit, offset) = (Limit::TextBytes, 0);
+                assert_eq!(error, ReadError::TooLarge { limit, offset });
             }
             Err(error) => panic!("{error}"),
         }
@@ -826,6 +833,318 @@ fn a_damaged_image_is_an_error_or_a_document_that_works() {
     );
 }
 
+// Limits.
+
+/// `{"PREFIX0":1,"PREFIX1":1,...}`
+fn object_of(prefix: &str, count: usize) -> String {
+    let members: Vec<_> = (0..count).map(|n| format!(r#""{prefix}{n}":1"#)).collect();
+    format!("{{{}}}", members.join(","))
+}
+
+/// `{"a":[...]}` with `count` different names.
+fn names(count: usize) -> String {
+    let full = (count - 1) / PROPERTIES;
+    let mut objects: Vec<_> = (0..full)
+        .map(|n| object_of(&format!("{n}_"), PROPERTIES))
+        .collect();
+    objects.push(object_of("last", count - 1 - full * PROPERTIES));
+    format!(r#"{{"a":[{}]}}"#, objects.join(","))
+}
+
+/// For each limit of one node: the text before what the limit is about, and a node that has `more` than the limit allows.
+fn limited(more: usize) -> Vec<(Limit, String, String)> {
+    let text = |limit, start: &str, most: usize, end: &str| {
+        (
+            limit,
+            start.into(),
+            format!("{start}\"{}\"{end}", "x".repeat(most + more)),
+        )
+    };
+    let levels = DEPTH - 3 + more;
+    let nested = ["[".repeat(levels), "]".repeat(levels)].concat();
+    // Up to the last name.
+    let until = |node: String| (node[..=node.rfind(",\"").unwrap()].to_string(), node);
+    let (before_property, properties) = until(object_of("k", PROPERTIES + more));
+    let (before_name, names) = until(names(NAMES + more));
+    vec![
+        text(Limit::StringBytes, r#"{"a":"#, STRING_BYTES, "}"),
+        text(Limit::IdBytes, r#"{"spdxId":"#, ID_BYTES, "}"),
+        text(Limit::IdBytes, r#"{"@id":"#, ID_BYTES, "}"),
+        text(Limit::StringBytes, r#"{"to":["#, STRING_BYTES, "]}"),
+        text(Limit::StringBytes, r#"{"spdxId":["#, STRING_BYTES, "]}"),
+        text(Limit::NameBytes, "{", NAME_BYTES, ":1}"),
+        (
+            Limit::NumberChars,
+            r#"{"a":"#.into(),
+            format!(r#"{{"a":{}}}"#, "1".repeat(NUMBER_CHARS + more)),
+        ),
+        (
+            Limit::Depth,
+            format!(r#"{{"a":{}"#, "[".repeat(DEPTH - 3)),
+            format!(r#"{{"a":{nested}}}"#),
+        ),
+        (Limit::Properties, before_property, properties),
+        (Limit::Names, before_name, names),
+    ]
+}
+
+fn past(limit: Limit, offset: usize) -> ReadError {
+    let offset = offset as u64;
+    ReadError::TooLarge { limit, offset }
+}
+
+#[test]
+fn the_reader_refuses_what_is_past_a_limit() {
+    let read_in_pieces = |json: &str, length| {
+        let mut reader = Reader::new();
+        json.as_bytes()
+            .chunks(length)
+            .try_for_each(|piece| reader.push(piece))?;
+        reader.finish()
+    };
+    let check = |start: &str, most: &str, end: &str, error: Option<ReadError>| {
+        let json = [start, most, end].concat();
+        for length in [json.len(), 1000, 7] {
+            let read = read_in_pieces(&json, length);
+            assert_eq!(read.err(), error);
+        }
+    };
+    for ((limit, _, most), (_, before, more)) in limited(0).into_iter().zip(limited(1)) {
+        check(r#"{"@graph":["#, &most, "]}", None);
+        let error = past(limit, 11 + before.len());
+        check(r#"{"@graph":["#, &more, "]}", Some(error));
+    }
+    // `@graph` is a property of the root.
+    let members = |count| object_of("k", count).replace('}', "");
+    let end = r#","@graph":[]}"#;
+    check("", &members(PROPERTIES - 1), end, None);
+    let root = members(PROPERTIES);
+    let error = past(Limit::Properties, root.len() + 1);
+    check("", &root, end, Some(error));
+    // The official context has 257 terms.
+    let start = r#"{"@context":"#;
+    let context = object_of("term", 257);
+    let error = past(
+        Limit::Properties,
+        start.len() + context.find("\"term256").unwrap(),
+    );
+    check(start, &context, r#","@graph":[]}"#, Some(error));
+}
+
+#[test]
+fn a_change_refuses_what_is_past_a_limit() {
+    type Edit = fn(&mut Change, NodeId, &str);
+    let whole: [Edit; 2] = [
+        |change, _, node| _ = change.append(node),
+        |change, at, node| _ = change.replace(at, node),
+    ];
+    // The value of `a`, which is an array after the insert.
+    let value: [Edit; 2] = [
+        |change, at, json| _ = change.set(at, "a", json),
+        |change, at, json| _ = change.insert(at, "a", json),
+    ];
+    for ((limit, _, most), (_, before, more)) in limited(0).into_iter().zip(limited(1)) {
+        let mut edits: Vec<_> = whole.map(|edit| (edit, &most[..], &more[..], 0)).into();
+        if let (Some(most), Some(more)) =
+            (most.strip_prefix(r#"{"a":"#), more.strip_prefix(r#"{"a":"#))
+        {
+            let edit = |edit| (edit, &most[..most.len() - 1], &more[..more.len() - 1], 5);
+            edits.push(edit(value[0]));
+            if limit != Limit::Depth {
+                edits.push(edit(value[1]));
+            }
+        }
+        for (edit, most, more, cut) in edits {
+            let mut document = graph(&["{}"]);
+            let node = document.nth(0).unwrap().at();
+            let mut change = Change::new();
+            edit(&mut change, node, more);
+            let Err(EditError::Json { error, .. }) = document.apply(change) else {
+                panic!("{limit:?}");
+            };
+            assert_eq!(error, past(limit, before.len() - cut));
+            assert_eq!(source(&document), r#"{"@graph":[{}]}"#);
+            let mut change = Change::new();
+            edit(&mut change, node, most);
+            document.apply(change).unwrap();
+            read(&source(&document));
+            document.to_image();
+        }
+    }
+}
+
+/// What a change gives beside JSON, and what only the whole document is past.
+#[test]
+fn a_change_refuses_a_document_past_a_limit() {
+    type Edit = fn(&mut Change, NodeId, usize);
+    let rename: Edit = |change, at, more| _ = change.rename(at, &"x".repeat(ID_BYTES + more));
+    let cases: [(Limit, String, Edit); 6] = [
+        (Limit::IdBytes, r#"{"spdxId":"a"}"#.into(), rename),
+        (Limit::IdBytes, "{}".into(), rename),
+        (Limit::NameBytes, "{}".into(), |change, at, more| {
+            _ = change.set(at, &"x".repeat(NAME_BYTES + more), "1");
+        }),
+        (
+            Limit::Properties,
+            object_of("k", PROPERTIES - 1),
+            |change, at, more| {
+                (0..=more).for_each(|n| _ = change.set(at, &format!("new{n}"), "1"));
+            },
+        ),
+        (Limit::Names, names(NAMES - 1), |change, at, more| {
+            (0..=more).for_each(|n| _ = change.insert(at, &format!("new{n}"), "1"));
+        }),
+        (Limit::Nodes, "{}".into(), |change, _, more| {
+            (0..=more).for_each(|_| _ = change.append("{}"));
+        }),
+    ];
+    for (expected, node, edit) in cases {
+        let mut document = graph(&[node]);
+        if expected == Limit::Nodes {
+            document.node_count = NODES as u32 - 1;
+        }
+        let node = NodeId::from(0);
+        let mut change = Change::new();
+        edit(&mut change, node, 1);
+        match document.apply(change) {
+            Err(EditError::TooLarge { limit, .. }) => assert_eq!(limit, expected),
+            other => panic!("{expected:?}: {other:?}"),
+        }
+        let mut change = Change::new();
+        edit(&mut change, node, 0);
+        document.apply(change).unwrap();
+        if expected != Limit::Nodes {
+            read(&source(&document));
+            document.to_image();
+        }
+    }
+    let mut document = graph(&["{}"]);
+    let root = |count| object_of("k", count).replace('}', r#","@graph":[]}"#);
+    document
+        .apply(Change::new().root(&root(PROPERTIES - 1)).clone())
+        .unwrap();
+    let error = document.apply(Change::new().root(&root(PROPERTIES)).clone());
+    assert!(error.unwrap_err().to_string().contains("256 properties"));
+}
+
+/// Each image is changed so that it has one more of something. Below the limit that gives a document, and at the limit an error.
+#[test]
+fn an_image_cannot_get_past_a_limit() {
+    let number = |mut number: usize| {
+        let mut out = Vec::new();
+        while number > 127 {
+            out.push(number as u8 | 128);
+            number >>= 7;
+        }
+        out.push(number as u8);
+        out
+    };
+    let replace = |image: &[u8], from: &[u8], to: &[u8]| {
+        let mut places = image.windows(from.len());
+        let at = places.position(|part| part == from).unwrap();
+        [&image[..at], to, &image[at + from.len()..]].concat()
+    };
+    let check = |more_than_limit: bool, image: Vec<u8>| {
+        let error = Document::from_image(&image).err();
+        assert_eq!(error, more_than_limit.then_some(ImageError::Damaged));
+    };
+    for below in [1, 0] {
+        let is_past = below == 0;
+        for (start, limit, end) in [
+            (r#"{"a":""#, STRING_BYTES, r#""}"#),
+            (r#"{"spdxId":""#, ID_BYTES, r#""}"#),
+            (r#"{"spdxId":"urn/"#, ID_BYTES - 4, r#""}"#),
+            (r#"{"to":""#, STRING_BYTES, r#""}"#),
+            (r#"{"to":"urn/"#, STRING_BYTES - 4, r#""}"#),
+            (r#"{""#, NAME_BYTES, r#"":null}"#),
+            (r#"{"a":"#, NUMBER_CHARS, "}"),
+        ] {
+            // With a point, because digits alone would be written as a hash.
+            let text = ["1.", &"1".repeat(limit - below - 2)].concat();
+            let string = |text: &str| [number(text.len() * 2), text.into()].concat();
+            let image = graph(&[[start, &text, end].concat()]).to_image();
+            let longer = string(&format!("{text}1"));
+            check(is_past, replace(&image, &string(&text), &longer));
+        }
+
+        let count = DEPTH - 3 - below;
+        let node = format!(r#"{{"a":{}{}}}"#, "[".repeat(count), "]".repeat(count));
+        let image = graph(&[node]).to_image();
+        // An array with one item.
+        let open = 1 << 3 | 4;
+        check(
+            is_past,
+            replace(&image, &vec![open; count - 1], &vec![open; count]),
+        );
+
+        let count = PROPERTIES - below;
+        let nulls = object_of("k", count).replace(":1", ":null");
+        let image = graph(&[nulls.as_str(), r#"{"new":null}"#]).to_image();
+        let shape = |count: usize| -> Vec<u8> {
+            let keys = (0..count).flat_map(number);
+            number(count).into_iter().chain(keys).collect()
+        };
+        let image = replace(&image, &shape(count), &shape(count + 1));
+        check(
+            is_past,
+            replace(&image, &vec![5; count], &vec![5; count + 1]),
+        );
+
+        let count = NAMES - below;
+        let image = graph(&[names(count)]).to_image();
+        let start = |count| [number(count), vec![2]].concat();
+        let image = replace(&image, &start(count), &[start(count + 1), vec![2]].concat());
+        check(is_past, replace(&image, b"a0_0", b"az0_0"));
+
+        let count = NODES - below;
+        let nodes = |count| [number(count), vec![0; count]].concat();
+        let mut image = graph(&["{}"]).to_image();
+        image.truncate(image.len() - nodes(1).len());
+        check(is_past, [image, nodes(count + 1)].concat());
+    }
+}
+
+#[test]
+fn a_document_at_all_limits_works() {
+    let mut nodes: Vec<_> = limited(0)
+        .into_iter()
+        .filter(|(limit, ..)| ![Limit::Properties, Limit::NameBytes, Limit::Names].contains(limit))
+        .map(|(.., node)| node)
+        .collect();
+    // With `a`, `spdxId`, `@id`, `to` and the long one, as many names as there can be.
+    let long = "n".repeat(NAME_BYTES);
+    nodes.push(format!(r#"{{"spdxId":"urn:a","to":["urn:a"],"{long}":1}}"#));
+    nodes.push(names(NAMES - 4));
+    let root = object_of("k", PROPERTIES - 1).replace('}', "");
+    let known = nodes.len();
+    let mut json = format!(r#"{root},"@graph":[{}"#, nodes.join(","));
+    json.push_str(&",{}".repeat(NODES - 1 - known));
+    let mut document = read(&(json.clone() + "]}"));
+    assert!(source(&document) == json.clone() + "]}");
+
+    let node = document.nth(known - 2).unwrap().at();
+    let mut change = Change::new();
+    change
+        .rename(node, &"y".repeat(ID_BYTES))
+        .set(node, "a", &json_string(&"é".repeat(STRING_BYTES / 2)))
+        .append(&limited(0)[7].2);
+    document.apply(change).unwrap();
+    assert_eq!(document.len(), NODES);
+    assert_eq!(document.node(node).unwrap().referrers().count(), 1);
+    assert_eq!(document.find("ÉÉ").nodes(&document).unwrap().count(), 1);
+    let more = document.apply(Change::new().append("{}").clone());
+    let limit = Limit::Nodes;
+    assert!(matches!(more, Err(EditError::TooLarge { limit: found, .. }) if found == limit));
+
+    let edited = source(&document);
+    let copy = Document::from_image(&document.to_image()).unwrap();
+    assert!(source(&copy) == edited);
+    assert!(source(&read(&edited)) == edited);
+    let offset = json.len() + 1;
+    let error = Document::from_slice((json + ",{},{}]}").as_bytes());
+    assert_eq!(error.unwrap_err(), past(limit, offset + 3));
+}
+
 // Time in proportion to the size: with a square of it, each of these would take minutes.
 
 #[test]
@@ -845,7 +1164,13 @@ fn chains_and_trees_of_many_nodes_take_linear_time() {
         .collect();
     star.push(relationship(0, all.join(",")));
     let distinct: Vec<_> = (0..COUNT)
-        .map(|n| format!(r#"{{"spdxId":"p{n}/{n}","k{n}":1,"to":["urn:0"]}}"#))
+        .map(|n| {
+            format!(
+                r#"{{"spdxId":"p{n}/{n}","k{}":1,"j{}":1,"to":["urn:0"]}}"#,
+                n / 1000,
+                n % 1000
+            )
+        })
         .collect();
     let repeated = vec![r#"{"spdxId":"urn:0","to":["urn:0"]}"#; COUNT];
     let repeated: Vec<_> = repeated.into_iter().map(String::from).collect();
@@ -916,20 +1241,14 @@ fn many_changes_one_by_one_take_linear_time() {
 }
 
 #[test]
-fn deep_values_take_no_stack_and_linear_time() {
-    // 1,990 levels, each with a repeated key, around many numbers.
-    let start = r#"{"a":0,"to":{"spdxId":"x"},"a":[1,"#.repeat(990);
-    let json = [
-        &start,
-        "0,".repeat(400_000).as_str(),
-        "0",
-        &"]}".repeat(990),
-    ]
-    .concat();
+fn deep_values_take_linear_time() {
+    // As deep as a node can be, each object with a repeated key, around many numbers.
+    let start = r#"{"a":0,"to":{"spdxId":"x"},"a":[1,"#.repeat(31);
+    let json = [&start, "0,".repeat(400_000).as_str(), "0", &"]}".repeat(31)].concat();
     let document = graph(&[json]);
-    assert_eq!(document.report().repeated_keys, 990);
+    assert_eq!(document.report().repeated_keys, 31);
     let node = document.nth(0).unwrap();
-    assert_eq!(node.links().count(), 990);
+    assert_eq!(node.links().count(), 31);
     let mut value = node.object().get("a");
     let mut depth = 0;
     while let Some(Value::Array(items)) = value {
@@ -939,7 +1258,7 @@ fn deep_values_take_no_stack_and_linear_time() {
             value = object.get("a");
         }
     }
-    assert_eq!(depth, 990);
+    assert_eq!(depth, 31);
     assert_eq!(source(&read(&source(&document))), source(&document));
     assert!(document.find("X").nodes(&document).unwrap().count() == 1);
     // A needle that is longer than all strings, and one that lies over their ends.

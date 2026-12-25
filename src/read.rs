@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use crate::block;
-use crate::limits::DEPTH;
+use crate::limits::*;
 use crate::number;
 
 /// Why a text is not read as an SPDX 3 document.
@@ -34,23 +34,37 @@ pub enum ReadError {
         /// The place of the item in `@graph`, from 0 on.
         position: u64,
     },
-    /// More objects and arrays lie inside each other than [`limits::DEPTH`](crate::limits::DEPTH).
-    TooDeep {
-        /// The place in bytes of the bracket that opens one level too many.
-        offset: u64,
-    },
     /// An earlier call of this [`Reader`](crate::Reader) gave an error.
     Failed,
     /// The input is past a limit of this library, or past [`Reader::max_bytes`](crate::Reader::max_bytes).
-    TooLarge(Limit),
+    TooLarge {
+        /// The limit.
+        limit: Limit,
+        /// The place in bytes of what is too much: the start of the string, number, object or array, or the first byte past `max_bytes`.
+        offset: u64,
+    },
 }
 
-/// The limit that an input is past.
+/// The limit that an input or a change is past.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Limit {
     /// What [`Reader::max_bytes`](crate::Reader::max_bytes) allows.
     InputBytes,
+    /// [`limits::DEPTH`](crate::limits::DEPTH)
+    Depth,
+    /// [`limits::STRING_BYTES`](crate::limits::STRING_BYTES)
+    StringBytes,
+    /// [`limits::ID_BYTES`](crate::limits::ID_BYTES)
+    IdBytes,
+    /// [`limits::NAME_BYTES`](crate::limits::NAME_BYTES)
+    NameBytes,
+    /// [`limits::NUMBER_CHARS`](crate::limits::NUMBER_CHARS)
+    NumberChars,
+    /// [`limits::PROPERTIES`](crate::limits::PROPERTIES)
+    Properties,
+    /// [`limits::NAMES`](crate::limits::NAMES)
+    Names,
     /// [`limits::NODES`](crate::limits::NODES)
     Nodes,
     /// [`limits::STRINGS`](crate::limits::STRINGS)
@@ -59,6 +73,26 @@ pub enum Limit {
     TextBytes,
     /// [`limits::VALUES`](crate::limits::VALUES)
     Values,
+}
+
+impl fmt::Display for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (most, of) = match self {
+            Limit::InputBytes => return f.write_str("more bytes than Reader::max_bytes allows"),
+            Limit::Depth => (DEPTH, "objects and arrays inside each other"),
+            Limit::StringBytes => (STRING_BYTES, "bytes in a string"),
+            Limit::IdBytes => (ID_BYTES, "bytes in an id"),
+            Limit::NameBytes => (NAME_BYTES, "bytes in the name of a property"),
+            Limit::NumberChars => (NUMBER_CHARS, "characters in a number"),
+            Limit::Properties => (PROPERTIES, "properties in an object"),
+            Limit::Names => (NAMES, "different names of properties"),
+            Limit::Nodes => (NODES, "nodes"),
+            Limit::Strings => (STRINGS, "different strings"),
+            Limit::TextBytes => (TEXT_BYTES, "bytes in all strings, or than the memory holds"),
+            Limit::Values => (VALUES, "values"),
+        };
+        write!(f, "more than {most} {of}")
+    }
 }
 
 impl fmt::Display for ReadError {
@@ -73,11 +107,8 @@ impl fmt::Display for ReadError {
             ReadError::NodeNotObject { position } => {
                 write!(f, "item {position} of @graph is not an object")
             }
-            ReadError::TooDeep { offset } => {
-                write!(f, "more than {DEPTH} levels at byte {offset}")
-            }
             ReadError::Failed => f.write_str("the reader gave an error before"),
-            ReadError::TooLarge(limit) => write!(f, "past the limit of {limit:?}"),
+            ReadError::TooLarge { limit, offset } => write!(f, "{limit}, at byte {offset}"),
         }
     }
 }
@@ -115,7 +146,8 @@ pub enum Event<'a> {
 }
 
 pub trait Consumer {
-    fn event(&mut self, event: Event<'_>) -> Result<(), ReadError>;
+    /// `offset` is the place in bytes where the token of the event starts.
+    fn event(&mut self, event: Event<'_>, offset: u64) -> Result<(), ReadError>;
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -144,19 +176,34 @@ enum Next {
     End,
 }
 
-/// What the scan of the present token found.
+/// The present token, and what its scan found.
 struct Token {
+    /// The place of its first byte in the text.
+    start: u64,
     /// The last byte is a backslash that waits for the character after it.
     in_escape: bool,
-    escapes: bool,
+    escapes: u64,
     ascii: bool,
 }
 
-const NEW_TOKEN: Token = Token {
-    in_escape: false,
-    escapes: false,
-    ascii: true,
-};
+impl Token {
+    fn new(start: u64) -> Token {
+        Token {
+            start,
+            in_escape: false,
+            escapes: 0,
+            ascii: true,
+        }
+    }
+
+    fn check(&self, length: u64, limit: Limit, most: usize) -> Result<(), ReadError> {
+        if length > most as u64 {
+            let offset = self.start;
+            return Err(ReadError::TooLarge { limit, offset });
+        }
+        Ok(())
+    }
+}
 
 const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
 
@@ -191,7 +238,7 @@ impl Parser {
             next: Next::Value,
             open: Vec::new(),
             pending: Vec::new(),
-            token: NEW_TOKEN,
+            token: Token::new(0),
             unescaped: Vec::new(),
             counts: Counts::default(),
         }
@@ -216,11 +263,10 @@ impl Parser {
         if !self.pending.is_empty() {
             let end = self.token_end(self.pending[0], piece, 0)?;
             let mut token = std::mem::take(&mut self.pending);
-            let start = self.before - token.len() as u64;
             token.extend_from_slice(&piece[..end.unwrap_or(piece.len())]);
             match end {
                 Some(end) => {
-                    self.finish_token(&token, start, to)?;
+                    self.finish_token(&token, to)?;
                     at = end;
                 }
                 None => {
@@ -238,18 +284,19 @@ impl Parser {
             match (self.next, byte) {
                 (Next::Value | Next::ValueOrEnd, b'"' | b'-' | b'0'..=b'9' | b'a'..=b'z')
                 | (Next::Key | Next::KeyOrEnd, b'"') => {
-                    self.token = NEW_TOKEN;
+                    self.token = Token::new(offset);
                     let Some(end) = self.token_end(byte, piece, at + 1)? else {
                         self.pending.extend_from_slice(&piece[at..]);
                         break;
                     };
-                    self.finish_token(&piece[at..end], offset, to)?;
+                    self.finish_token(&piece[at..end], to)?;
                     at = end;
                     continue;
                 }
                 (Next::Value | Next::ValueOrEnd, b'{' | b'[') => {
                     if self.depth + self.open.len() == DEPTH {
-                        return Err(ReadError::TooDeep { offset });
+                        let limit = Limit::Depth;
+                        return Err(ReadError::TooLarge { limit, offset });
                     }
                     let (container, next, event) = if byte == b'{' {
                         (Container::Object, Next::KeyOrEnd, Event::StartObject)
@@ -258,21 +305,21 @@ impl Parser {
                     };
                     self.open.push(container);
                     self.next = next;
-                    to.event(event)?;
+                    to.event(event, offset)?;
                 }
                 (Next::KeyOrEnd | Next::CommaOrEnd, b'}')
                     if self.open.last() == Some(&Container::Object) =>
                 {
                     self.open.pop();
                     self.next = self.after_value();
-                    to.event(Event::EndObject)?;
+                    to.event(Event::EndObject, offset)?;
                 }
                 (Next::ValueOrEnd | Next::CommaOrEnd, b']')
                     if self.open.last() == Some(&Container::Array) =>
                 {
                     self.open.pop();
                     self.next = self.after_value();
-                    to.event(Event::EndArray)?;
+                    to.event(Event::EndArray, offset)?;
                 }
                 (Next::Colon, b':') => self.next = Next::Value,
                 (Next::CommaOrEnd, b',') => {
@@ -308,6 +355,7 @@ impl Parser {
     }
 
     /// The end of the token that starts with the byte `first`, or None if the piece ends before. Looks at no byte before `from`.
+    /// Refuses a token that is too long before the next piece comes.
     fn token_end(
         &mut self,
         first: u8,
@@ -318,17 +366,29 @@ impl Parser {
             let end = piece[from..].iter().position(|byte| {
                 !matches!(byte, b'-' | b'+' | b'.') && !byte.is_ascii_alphanumeric()
             });
-            return Ok(end.map(|length| from + length));
+            let end = end.map(|length| from + length);
+            let length = self.before + end.unwrap_or(piece.len()) as u64 - self.token.start;
+            if matches!(first, b'-' | b'0'..=b'9') {
+                self.token.check(length, Limit::NumberChars, NUMBER_CHARS)?;
+            } else if length > "false".len() as u64 {
+                let offset = self.token.start;
+                return Err(ReadError::Syntax { offset });
+            }
+            return Ok(end);
         }
         let mut at = from + usize::from(self.token.in_escape);
         self.token.in_escape = false;
         loop {
             at = block::string_stop(piece, at, &mut self.token.ascii);
+            // An escape has at most 6 bytes and stands for at least 1.
+            let least = (self.before + at as u64 - self.token.start - 1)
+                .saturating_sub(5 * self.token.escapes);
+            self.token.check(least, Limit::StringBytes, STRING_BYTES)?;
             match piece.get(at) {
                 None => return Ok(None),
                 Some(b'"') => return Ok(Some(at + 1)),
                 Some(b'\\') => {
-                    self.token.escapes = true;
+                    self.token.escapes += 1;
                     self.token.in_escape = at + 1 == piece.len();
                     at += 2;
                 }
@@ -341,15 +401,11 @@ impl Parser {
     }
 
     /// Hands on a whole token, a string with its quotes.
-    fn finish_token(
-        &mut self,
-        token: &[u8],
-        offset: u64,
-        to: &mut impl Consumer,
-    ) -> Result<(), ReadError> {
+    fn finish_token(&mut self, token: &[u8], to: &mut impl Consumer) -> Result<(), ReadError> {
+        let offset = self.token.start;
         if token[0] != b'"' {
             self.next = self.after_value();
-            return to.event(match token {
+            let event = match token {
                 b"true" => Event::Bool(true),
                 b"false" => Event::Bool(false),
                 b"null" => Event::Null,
@@ -360,11 +416,12 @@ impl Parser {
                     self.counts.inexact_numbers += u64::from(!number::is_exact(text));
                     Event::Number(text)
                 }
-            });
+            };
+            return to.event(event, offset);
         }
         let inside = &token[1..token.len() - 1];
         let is_plain =
-            !self.token.escapes && (self.token.ascii || std::str::from_utf8(inside).is_ok());
+            self.token.escapes == 0 && (self.token.ascii || std::str::from_utf8(inside).is_ok());
         let text = if is_plain {
             inside
         } else {
@@ -375,12 +432,14 @@ impl Parser {
                 })?;
             &self.unescaped
         };
+        self.token
+            .check(text.len() as u64, Limit::StringBytes, STRING_BYTES)?;
         if matches!(self.next, Next::Key | Next::KeyOrEnd) {
             self.next = Next::Colon;
-            to.event(Event::Key(text))
+            to.event(Event::Key(text), offset)
         } else {
             self.next = self.after_value();
-            to.event(Event::Text(text))
+            to.event(Event::Text(text), offset)
         }
     }
 }
@@ -457,7 +516,7 @@ mod tests {
     struct Log(String);
 
     impl Consumer for Log {
-        fn event(&mut self, event: Event<'_>) -> Result<(), ReadError> {
+        fn event(&mut self, event: Event<'_>, _: u64) -> Result<(), ReadError> {
             let line = match event {
                 Event::Key(text) => format!("key {}", text.escape_ascii()),
                 Event::Text(text) => format!("text {}", text.escape_ascii()),
@@ -636,53 +695,100 @@ mod tests {
         assert!(events.contains("number 12345678901234567890\n"));
     }
 
-    #[test]
-    fn the_depth_has_a_limit() {
-        let nested = |depth| ["[".repeat(depth), "]".repeat(depth)].concat();
-        assert!(read_whole(nested(DEPTH).as_bytes()).is_ok());
-        let offset = DEPTH as u64;
-        let too_deep = Err(ReadError::TooDeep { offset });
-        assert_eq!(read_whole(nested(DEPTH + 1).as_bytes()), too_deep);
-        assert_eq!(read_whole("[".repeat(4 << 20).as_bytes()), too_deep);
+    fn too_large<T>(limit: Limit, offset: u64) -> Result<T, ReadError> {
+        Err(ReadError::TooLarge { limit, offset })
     }
 
-    /// Rescanning a long token for each piece would take many minutes.
+    /// Each as the only item of an array, whole and in pieces.
     #[test]
-    fn a_long_token_in_small_pieces_takes_time_in_proportion_to_its_length() {
+    fn a_token_and_the_depth_have_limits() {
+        let text = |inside: &str, count| format!("[\"{}\"]", inside.repeat(count));
+        let nested = |depth| ["[".repeat(depth), "]".repeat(depth)].concat();
+        let number = |start: &str, zeros| format!("[{start}{}]", "0".repeat(zeros));
+        let (string, half) = (Limit::StringBytes, STRING_BYTES / 2);
+        for (most, more, limit, offset) in [
+            (text("a", 2 * half), text("a", 2 * half + 1), string, 1),
+            (text("é", half), text("é", half + 1), string, 1),
+            (text("\\n", 2 * half), text("\\n", 2 * half + 1), string, 1),
+            (
+                text("\\u0061", 2 * half),
+                text("\\u0061", 2 * half + 1),
+                string,
+                1,
+            ),
+            (text("\\u00e9", half), text("\\u00e9", half + 1), string, 1),
+            (
+                text("\\ud83d\\ude00", half / 2),
+                text("\\ud83d\\ude00", half / 2 + 1),
+                string,
+                1,
+            ),
+            (number("1", 63), number("1", 64), Limit::NumberChars, 1),
+            (number("-0.", 61), number("-0.", 62), Limit::NumberChars, 1),
+            (nested(DEPTH), nested(DEPTH + 1), Limit::Depth, DEPTH as u64),
+        ] {
+            for piece in [usize::MAX, 65_537, 11] {
+                assert!(read(most.as_bytes().chunks(piece)).is_ok());
+                assert_eq!(
+                    read(more.as_bytes().chunks(piece)),
+                    too_large(limit, offset)
+                );
+            }
+        }
+    }
+
+    /// What does not end is refused before it takes memory.
+    #[test]
+    fn a_token_without_an_end_is_refused_while_it_is_read() {
+        for (start, more, most, error) in [
+            ("\"", "a", STRING_BYTES, too_large(Limit::StringBytes, 1)),
+            (
+                "\"",
+                "\\u0061",
+                6 * STRING_BYTES,
+                too_large(Limit::StringBytes, 1),
+            ),
+            ("1", "0", NUMBER_CHARS, too_large(Limit::NumberChars, 1)),
+            ("t", "r", 5, syntax(1)),
+        ] {
+            let (mut parser, mut log) = (Parser::new(), Log::default());
+            parser.push(b"[", &mut log).unwrap();
+            parser.push(start.as_bytes(), &mut log).unwrap();
+            let piece = more.repeat(1000);
+            let mut pushed = 0;
+            let refused: Result<(), _> = loop {
+                match parser.push(piece.as_bytes(), &mut log) {
+                    Ok(()) => pushed += piece.len(),
+                    Err(error) => break Err(error),
+                }
+                assert!(parser.pending.len() <= most + 1);
+            };
+            assert_eq!(refused, error);
+            assert!(pushed <= most && pushed + piece.len() >= most);
+        }
+    }
+
+    /// Rescanning a long string for each piece would take many minutes.
+    #[test]
+    fn a_long_string_in_small_pieces_takes_time_in_proportion_to_its_length() {
         struct Length(usize);
         impl Consumer for Length {
-            fn event(&mut self, event: Event<'_>) -> Result<(), ReadError> {
-                self.0 += match event {
-                    Event::Number(text) => text.len(),
-                    Event::Text(text) => text.len(),
-                    _ => 1,
-                };
+            fn event(&mut self, event: Event<'_>, _: u64) -> Result<(), ReadError> {
+                if let Event::Text(text) = event {
+                    self.0 += text.len();
+                }
                 Ok(())
             }
         }
-        let length = 1 << 20;
-        let nested = [
-            "[".repeat(1900),
-            "1,".repeat(length / 2),
-            "1".into(),
-            "]".repeat(1900),
-        ]
-        .concat();
-        for (text, expected) in [
-            ("7".repeat(length), length),
-            (format!("\"{}\"", "\\\\".repeat(length / 2)), length / 2),
-            (
-                format!("\"{}\"", "\\u00e9".repeat(length / 6)),
-                length / 6 * 2,
-            ),
-            (nested, 2 * 1900 + length / 2 + 1),
-        ] {
+        let count = 1 << 19;
+        for (inside, length) in [("\\\\", 1), ("\\u00e9", 2)] {
+            let text = format!("\"{}\"", inside.repeat(count));
             let (mut parser, mut total) = (Parser::new(), Length(0));
             for piece in text.as_bytes().chunks(1) {
                 parser.push(piece, &mut total).unwrap();
             }
             parser.finish(&mut total).unwrap();
-            assert_eq!(total.0, expected);
+            assert_eq!(total.0, count * length);
         }
     }
 }

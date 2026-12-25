@@ -453,11 +453,11 @@ mod tests {
     /// Each of 20 structures comes twice, and takes 1 MB as text.
     #[test]
     fn the_templates_do_not_grow_with_the_output() {
-        let deep = |n| format!(r#"{{"k{n}":{}{n}{}}}"#, "[".repeat(100), "]".repeat(100));
+        let deep = |n| format!(r#"{{"k{n}":{}{n}{}}}"#, "[".repeat(60), "]".repeat(60));
         let nodes: Vec<_> = (0..40).map(|n| deep(n % 20)).collect();
         let json = format!(r#"{{"@graph":[{}]}}"#, nodes.join(","));
         let document = Document::from_slice(json.as_bytes()).unwrap();
-        let options = WriteOptions::default().indent(100);
+        let options = WriteOptions::default().indent(255);
         let mut progress = Progress::new(&options);
         let mut out = Vec::new();
         while progress.next(&document, &mut out, 1) {
@@ -465,7 +465,7 @@ mod tests {
             assert!(held < TEMPLATE_BYTES + (2 << 20), "{held}");
         }
         assert!(out.len() > 5 * TEMPLATE_BYTES);
-        let expected = rewrite(json.as_bytes(), JsonForm::Source, 100).unwrap();
+        let expected = rewrite(json.as_bytes(), JsonForm::Source, 255).unwrap();
         assert!(out == expected.as_bytes());
     }
 

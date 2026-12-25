@@ -6,9 +6,9 @@
 use std::fmt;
 use std::sync::OnceLock;
 
-use crate::build::{Keys, keys_of};
+use crate::build::{Keys, Role, keys_of};
 use crate::column::{Bits, Column, Packer, fold, unfold};
-use crate::limits::{DEPTH, NODES, STRINGS, TEXT_BYTES, VALUES};
+use crate::limits::*;
 use crate::number::is_number;
 use crate::schema_table::REFERENCE_KEYS;
 use crate::store::*;
@@ -186,7 +186,8 @@ impl<'a> Input<'a> {
         Ok(taken)
     }
 
-    fn strings(&mut self) -> Read<Strings> {
+    /// Strings of at most `most` bytes each, and the length of the longest one.
+    fn strings(&mut self, most: usize) -> Read<(Strings, usize)> {
         let count = self.count(STRINGS)?;
         let mut lengths = Input(self.0);
         for _ in 0..count {
@@ -194,10 +195,12 @@ impl<'a> Input<'a> {
         }
         let mut starts = Packer::new();
         let mut bytes = Vec::new();
+        let mut longest = 0;
         for _ in 0..count {
             starts.push(bytes.len() as u32);
             let number = lengths.number()?;
             let length = usize::try_from(number >> 1).map_err(|_| ImageError::Damaged)?;
+            longest = longest.max(length);
             if number & 1 == 0 {
                 bytes.extend_from_slice(self.take(length)?);
             } else {
@@ -208,6 +211,7 @@ impl<'a> Input<'a> {
             }
             check(bytes.len() <= TEXT_BYTES)?;
         }
+        check(longest <= most)?;
         starts.push(bytes.len() as u32);
         bytes.shrink_to_fit();
         let strings = Strings {
@@ -218,18 +222,18 @@ impl<'a> Input<'a> {
         check(is_text(&strings.bytes))?;
         let starts = (0..count).filter_map(|at| strings.bytes.get(strings.starts.get(at) as usize));
         check(starts.into_iter().all(|byte| !(0x80..0xc0).contains(byte)))?;
-        Ok(strings)
+        Ok((strings, longest))
     }
 
     fn keys(&mut self) -> Read<Keys> {
         let mut keys = Keys::new();
-        let names = self.strings()?;
+        let (names, _) = self.strings(NAME_BYTES)?;
         for (at, name) in (0..).zip(names.iter()) {
             check(keys.code(name).is_ok_and(|code| code == at))?;
         }
         for shape in 0..self.count(STRINGS)? as u32 {
             let mut list = Vec::new();
-            for _ in 0..self.count(VALUES)? {
+            for _ in 0..self.count(PROPERTIES)? {
                 list.extend(self.below(names.count)?.to_le_bytes());
             }
             check(keys.shape(&list).is_ok_and(|code| code == shape))?;
@@ -237,47 +241,48 @@ impl<'a> Input<'a> {
         Ok(keys)
     }
 
-    /// Reads the cells of the first node of a group, which stands inside `depth` objects and arrays, and gives the kinds of its strings.
-    fn pattern(&mut self, keys: &Keys, depth: usize, pattern: &mut Vec<u32>) -> Read<Vec<u32>> {
-        let mut leaves = Vec::new();
-        // The open objects and arrays: the place of each, and the number of values that are missing.
-        let mut open: Vec<(usize, u64)> = Vec::new();
-        loop {
-            let number = self.number()?;
-            let (word_kind, rest) = ((number & 7) as u32, number >> 3);
-            check(word_kind == OBJECT || !open.is_empty())?;
-            if let Some((_, missing)) = open.last_mut() {
-                *missing -= 1;
+    /// Reads the cells of a value that stands inside `depth` objects and arrays, under a key with a role. Of each string, `leaves` gets the kind, and whether it is the id of an object.
+    fn pattern(
+        &mut self,
+        keys: &Keys,
+        depth: usize,
+        role: Role,
+        pattern: &mut Vec<u32>,
+        leaves: &mut Vec<(u32, bool)>,
+    ) -> Read<()> {
+        let number = self.number()?;
+        let (word_kind, rest) = ((number & 7) as u32, number >> 3);
+        let at = pattern.len();
+        match word_kind {
+            TEXT | ID | LITERAL => {
+                check(word_kind != TEXT || role != Role::Id)?;
+                pattern.push(cell(word_kind, leaves.len() as u32));
+                leaves.push((word_kind, role == Role::Id));
+                return Ok(());
             }
-            match word_kind {
-                TEXT | ID | LITERAL => {
-                    pattern.push(cell(word_kind, leaves.len() as u32));
-                    leaves.push(word_kind);
+            NULL => {
+                pattern.push(cell(NULL, 0));
+                return Ok(());
+            }
+            OBJECT => {
+                check(depth < DEPTH && rest < keys.shape_count() as u64)?;
+                check(!keys.repeats(rest as usize))?;
+                pattern.extend([cell(OBJECT, rest as u32), 0]);
+                for key in keys_of(keys.of_shape(rest as usize)) {
+                    self.pattern(keys, depth + 1, keys.role(key), pattern, leaves)?;
                 }
-                OBJECT | ARRAY => {
-                    let is_object = word_kind == OBJECT;
-                    let end = if is_object {
-                        keys.shape_count()
-                    } else {
-                        VALUES
-                    };
-                    check(rest < end as u64 && depth + open.len() < DEPTH)?;
-                    check(!is_object || !keys.repeats(rest as usize))?;
-                    let of_shape = || keys.of_shape(rest as usize).len() as u64 / 4;
-                    open.push((pattern.len(), if is_object { of_shape() } else { rest }));
-                    pattern.extend([cell(word_kind, rest as u32), 0]);
+            }
+            ARRAY => {
+                check(depth < DEPTH && rest < VALUES as u64)?;
+                pattern.extend([cell(ARRAY, rest as u32), 0]);
+                for _ in 0..rest {
+                    self.pattern(keys, depth + 1, Role::Other, pattern, leaves)?;
                 }
-                NULL => pattern.push(cell(NULL, 0)),
-                _ => return Err(ImageError::Damaged),
             }
-            while let Some(&(at, 0)) = open.last() {
-                pattern[at + 1] = (pattern.len() - at) as u32;
-                open.pop();
-            }
-            if open.is_empty() {
-                return Ok(leaves);
-            }
+            _ => return Err(ImageError::Damaged),
         }
+        pattern[at + 1] = (pattern.len() - at) as u32;
+        Ok(())
     }
 }
 
@@ -373,7 +378,7 @@ impl Document {
         out
     }
 
-    /// Reads what [`Document::to_image`] wrote. Damaged bytes give an error or a document with wrong content, but no panic.
+    /// Reads what [`Document::to_image`] wrote. Damaged bytes give an error or a document with wrong content, but no panic. The [`limits`](crate::limits) hold here too.
     ///
     /// Unstable: it can change before version 1.0.
     pub fn from_image(image: &[u8]) -> Result<Document, ImageError> {
@@ -388,22 +393,25 @@ impl Document {
             repeated_keys: input.number()?,
             standard_context: false,
         };
-        let root = input.strings()?;
+        let (root, _) = input.strings(usize::MAX)?;
         let keys = input.keys()?;
-        let prefixes = input.strings()?;
-        let tails = input.strings()?;
+        let (prefixes, longest_prefix) = input.strings(STRING_BYTES)?;
+        let (tails, longest_tail) = input.strings(STRING_BYTES)?;
         let mut last = 0;
         let prefix_of: Column = (0..tails.count)
             .map(|_| input.near(&mut last, prefixes.count))
             .collect::<Read<_>>()?;
-        let texts = input.strings()?;
+        let (texts, _) = input.strings(STRING_BYTES)?;
 
         let depth = if root.count > 0 { 2 } else { 0 };
         let mut pattern = Vec::new();
         let mut groups = Vec::new();
         for _ in 0..input.count(NODES)? {
             let slot = pattern.len() as u32;
-            groups.push((slot, input.pattern(&keys, depth, &mut pattern)?));
+            let mut leaves = Vec::new();
+            input.pattern(&keys, depth, Role::Other, &mut pattern, &mut leaves)?;
+            check(kind(pattern[slot as usize]) == OBJECT)?;
+            groups.push((slot, leaves));
         }
         let node_count = input.count(NODES)?;
         let group_of = (0..node_count).map(|_| input.below(groups.len()));
@@ -412,6 +420,7 @@ impl Document {
         group_of.iter().for_each(|&group| rows[group as usize] += 1);
 
         let mut literals = Bits::new(texts.count);
+        let mut own_ids = Bits::new(tails.count);
         let mut values = Packer::new();
         let mut first = 0;
         let mut cells = 0;
@@ -425,7 +434,7 @@ impl Document {
             });
             cells += u64::from(rows) * u64::from(pattern[*slot as usize + 1]);
             check(cells <= VALUES as u64)?;
-            for &leaf in leaves {
+            for &(leaf, is_own_id) in leaves {
                 check(rows as usize <= input.0.len())?;
                 first += rows;
                 let end = if leaf == ID { tails.count } else { texts.count };
@@ -435,6 +444,8 @@ impl Document {
                     values.push(code);
                     if leaf == LITERAL {
                         literals.set(code as usize);
+                    } else if is_own_id {
+                        own_ids.set(code as usize);
                     }
                 }
             }
@@ -443,7 +454,20 @@ impl Document {
         for text in literals.list() {
             let text = std::str::from_utf8(texts.get(text as usize));
             let is_literal = |text| matches!(text, "true" | "false") || is_number(text);
-            check(text.is_ok_and(is_literal))?;
+            check(text.is_ok_and(|text| text.len() <= NUMBER_CHARS && is_literal(text)))?;
+        }
+
+        // Else each id is short enough.
+        if longest_prefix + longest_tail > ID_BYTES {
+            for id in 0..tails.count {
+                let prefix = prefixes.starts.range(prefix_of.get(id) as usize);
+                let most = if own_ids.has(id) {
+                    ID_BYTES
+                } else {
+                    STRING_BYTES
+                };
+                check(prefix.len() + tails.starts.range(id).len() <= most)?;
+            }
         }
 
         let base = Base {

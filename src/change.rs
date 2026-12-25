@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::build::{Cells, Codes, Keys};
 use crate::find::WrongRevision;
-use crate::limits::{NODES, STRINGS, TEXT_BYTES, VALUES};
+use crate::limits::{DEPTH, ID_BYTES, NODES, STRINGS, TEXT_BYTES, VALUES};
 use crate::read::{Consumer, Event, Limit, Parser, ReadError};
 use crate::store::*;
 use crate::value::NodeId;
@@ -161,6 +161,13 @@ pub enum EditError {
         /// What is wrong with the JSON.
         error: ReadError,
     },
+    /// The document would be past a limit. A limit that the JSON of an operation itself is past is an [`EditError::Json`].
+    TooLarge {
+        /// The number of the operation in the change, from 0 on.
+        operation: usize,
+        /// The limit.
+        limit: Limit,
+    },
     /// The node of an operation is not there.
     NoNode {
         /// The number of the operation in the change, from 0 on.
@@ -186,6 +193,7 @@ impl fmt::Display for EditError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EditError::Json { operation, error } => write!(f, "operation {operation}: {error}"),
+            EditError::TooLarge { operation, limit } => write!(f, "operation {operation}: {limit}"),
             EditError::NoNode { operation, at } => {
                 write!(f, "operation {operation}: there is no node {}", at.0)
             }
@@ -215,14 +223,14 @@ impl Codes for Document {
         &mut self.keys
     }
 
-    fn text(&mut self, text: &[u8]) -> Result<u32, ReadError> {
+    fn text(&mut self, text: &[u8]) -> Result<u32, Limit> {
         let code = self.base.texts.count + self.more_texts.len();
         self.check_room(code, text)?;
         self.more_texts.push(text.to_vec());
         Ok(code as u32)
     }
 
-    fn id(&mut self, text: &[u8]) -> Result<u32, ReadError> {
+    fn id(&mut self, text: &[u8]) -> Result<u32, Limit> {
         if let Some(code) = self.find_id(text) {
             return Ok(code);
         }
@@ -238,8 +246,10 @@ struct ValueReader<'a> {
 }
 
 impl Consumer for ValueReader<'_> {
-    fn event(&mut self, event: Event<'_>) -> Result<(), ReadError> {
-        self.cells.event(event, self.document).map(|_| ())
+    fn event(&mut self, event: Event<'_>, offset: u64) -> Result<(), ReadError> {
+        let read = self.cells.event(event, self.document);
+        read.map(|_| ())
+            .map_err(|limit| ReadError::TooLarge { limit, offset })
     }
 }
 
@@ -275,6 +285,7 @@ impl Document {
                 self.enter_state(undo.to);
                 return Err(match error {
                     Refusal::Json(error) => EditError::Json { operation, error },
+                    Refusal::TooLarge(limit) => EditError::TooLarge { operation, limit },
                     Refusal::NoNode(at) => EditError::NoNode { operation, at },
                     Refusal::NoGraph => EditError::NoGraph { operation },
                     Refusal::NoEmptyGraph => EditError::NoEmptyGraph { operation },
@@ -387,7 +398,7 @@ impl Document {
                 self.root.as_ref().ok_or(Refusal::NoGraph)?;
                 let node = self.node_count;
                 if node as usize >= NODES {
-                    return Err(ReadError::TooLarge(Limit::Nodes).into());
+                    return Err(Limit::Nodes.into());
                 }
                 let slot = self.object(&json)?;
                 self.node_count += 1;
@@ -439,8 +450,12 @@ impl Document {
     }
 
     fn rename(&mut self, at: NodeId, top: Spot, id: &str, undo: &mut Undo) -> Result<(), Refusal> {
+        if id.len() > ID_BYTES {
+            return Err(Limit::IdBytes.into());
+        }
         let Some(old) = self.id_of(top) else {
-            let value = self.value_of("spdxId", &crate::json_string(id), 1)?;
+            let id = self.id(id.as_bytes())?;
+            let value = self.push_cells(&[cell(ID, id)])?;
             let slot = self.with_member(top, "spdxId", Some(value))?;
             let before = put(&mut self.edited, at.0, Some(slot));
             undo.edited.entry(at.0).or_insert(before);
@@ -459,24 +474,24 @@ impl Document {
     }
 
     /// Keeps the strings within the limits of the reader, so that `rebuilt` can read them again.
-    fn check_room(&mut self, count: usize, text: &[u8]) -> Result<(), ReadError> {
+    fn check_room(&mut self, count: usize, text: &[u8]) -> Result<(), Limit> {
         if count >= STRINGS {
-            return Err(ReadError::TooLarge(Limit::Strings));
+            return Err(Limit::Strings);
         }
         let base = &self.base;
         let read = [&base.texts, &base.tails, &base.prefixes].map(|strings| strings.bytes.len());
         let read = read.into_iter().max().unwrap_or_default();
         if text.len() > TEXT_BYTES.saturating_sub(read + self.more_bytes) {
-            return Err(ReadError::TooLarge(Limit::TextBytes));
+            return Err(Limit::TextBytes);
         }
         self.more_bytes += text.len();
         Ok(())
     }
 
     /// Appends cells to the pattern, within the limits of the reader. Their leaves are strings and not columns.
-    fn push_cells(&mut self, cells: &[u32]) -> Result<Spot, ReadError> {
+    fn push_cells(&mut self, cells: &[u32]) -> Result<Spot, Limit> {
         if cells.len() > VALUES - self.cells {
-            return Err(ReadError::TooLarge(Limit::Values));
+            return Err(Limit::Values);
         }
         self.cells += cells.len();
         let slot = self.pattern.len() as u32;
@@ -484,25 +499,26 @@ impl Document {
         Ok(Spot::own(slot))
     }
 
-    /// Refuses a value of the document that would be too deep inside `depth` objects and arrays. The offset of the error is one in the JSON of the value.
-    fn check_depth(&self, value: Spot, depth: usize) -> Result<(), ReadError> {
-        struct Nothing;
-        impl Consumer for Nothing {
-            fn event(&mut self, _: Event<'_>) -> Result<(), ReadError> {
-                Ok(())
-            }
+    /// Refuses a value of the document that would be too deep inside `depth` objects and arrays.
+    fn check_depth(&self, value: Spot, depth: usize) -> Result<(), Limit> {
+        if !matches!(kind(self.word(value)), OBJECT | ARRAY | GROWN) {
+            return Ok(());
         }
-        Parser::at_depth(depth).push(&self.json_of(value), &mut Nothing)
+        if depth == DEPTH {
+            return Err(Limit::Depth);
+        }
+        self.children(value)
+            .try_for_each(|(_, child)| self.check_depth(child, depth + 1))
     }
 
     /// Reads the value of a property that stands inside `depth` objects and arrays.
-    fn value_of(&mut self, key: &str, json: &str, depth: usize) -> Result<Spot, ReadError> {
+    fn value_of(&mut self, key: &str, json: &str, depth: usize) -> Result<Spot, Refusal> {
         let key = self.keys.code(key.as_bytes())?;
         let cells = Cells::under(self.keys.role(key));
         self.read_value(cells, json, depth)
     }
 
-    fn read_value(&mut self, cells: Cells, json: &str, depth: usize) -> Result<Spot, ReadError> {
+    fn read_value(&mut self, cells: Cells, json: &str, depth: usize) -> Result<Spot, Refusal> {
         let mut parser = Parser::at_depth(depth);
         let mut value = ValueReader {
             cells,
@@ -512,20 +528,20 @@ impl Document {
         parser.finish(&mut value)?;
         let mut cells = value.cells;
         cells.drop_repeats(&mut self.keys)?;
-        self.push_cells(&cells.cells)
+        Ok(self.push_cells(&cells.cells)?)
     }
 
     /// Reads the object of a node, and gives its place in the pattern.
-    fn object(&mut self, json: &str) -> Result<u32, ReadError> {
+    fn object(&mut self, json: &str) -> Result<u32, Refusal> {
         let object = self.read_value(Cells::default(), json, self.node_depth())?;
         if kind(self.word(object)) != OBJECT {
-            return Err(ReadError::RootNotObject);
+            return Err(ReadError::RootNotObject.into());
         }
         Ok(object.slot)
     }
 
     /// Writes an object with one property set or taken away. The other values stay where they are.
-    fn with_member(&mut self, top: Spot, key: &str, value: Option<Spot>) -> Result<u32, ReadError> {
+    fn with_member(&mut self, top: Spot, key: &str, value: Option<Spot>) -> Result<u32, Limit> {
         let key = self.keys.code(key.as_bytes())?;
         let mut members: Vec<_> = self.children(top).collect();
         match (members.iter().position(|&(other, _)| other == key), value) {
@@ -555,6 +571,7 @@ impl Document {
 /// An `EditError` without the number of the operation.
 enum Refusal {
     Json(ReadError),
+    TooLarge(Limit),
     NoNode(NodeId),
     NoGraph,
     NoEmptyGraph,
@@ -563,5 +580,11 @@ enum Refusal {
 impl From<ReadError> for Refusal {
     fn from(error: ReadError) -> Refusal {
         Refusal::Json(error)
+    }
+}
+
+impl From<Limit> for Refusal {
+    fn from(limit: Limit) -> Refusal {
+        Refusal::TooLarge(limit)
     }
 }
