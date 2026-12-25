@@ -203,7 +203,7 @@ impl Document {
         }
     }
 
-    /// SPDX names each class of relationships so, and a later version will do the same.
+    /// By the name, so that a class that the schema table does not know counts too.
     pub(crate) fn is_relationship(&self, top: Spot) -> bool {
         self.types(top)
             .any(|class| self.parts(class).0.ends_with(b"Relationship"))

@@ -373,9 +373,7 @@ impl Document {
         out
     }
 
-    /// Reads what [`Document::to_image`] wrote. The bytes are checked: whatever they are, the result is an error or a document that works.
-    ///
-    /// There is no checksum, so a change inside of a string is not noticed.
+    /// Reads what [`Document::to_image`] wrote. Damaged bytes give an error or a document with wrong content, but no panic.
     ///
     /// Unstable: it can change before version 1.0.
     pub fn from_image(image: &[u8]) -> Result<Document, ImageError> {

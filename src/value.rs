@@ -15,13 +15,13 @@ use crate::write::{WriteOptions, write_string};
 
 /// The number of a node. It stays the same when the document changes, and no other node of the document gets it.
 ///
-/// In another document it means another node or none.
+/// In another document it means another node or none. A clone keeps the numbers of the nodes that it has.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct NodeId(pub(crate) u32);
 
 /// The number of a string. Equal numbers mean equal strings, but one string can have several numbers.
 ///
-/// In another document it means another string or none. Unstable: it can change before version 1.0.
+/// It belongs to one state of the document. In another one it can mean another string or none. Unstable: it can change before version 1.0.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct TextId(u32);
 
@@ -58,7 +58,7 @@ macro_rules! numbers {
 }
 numbers!(NodeId TextId Key);
 
-/// An object of `@graph`: an element of SPDX or a `CreationInfo`.
+/// An object of `@graph`, or the root if it has no `@graph`.
 ///
 /// ```
 /// # let json = br#"{"@graph": [{"type": "software_File", "spdxId": "urn:a", "createdBy": ["urn:b"]}]}"#;
@@ -166,7 +166,7 @@ pub struct Number<'a>(&'a str);
 #[derive(Clone, Copy)]
 pub struct Relationship<'a>(Node<'a>);
 
-/// A JSON value. Its `Display` is compact JSON, which other libraries can read.
+/// A JSON value. Its `Display` is compact JSON.
 ///
 /// ```
 /// # let json = br#"{"@graph": [{"type": "Hash", "algorithm": "md5"}]}"#;
@@ -189,7 +189,7 @@ pub enum Value<'a> {
 }
 
 impl Document {
-    /// The number of a property name, or None if the document never had it.
+    /// The number of a property name, or None if no object has it. A number does not mean that one has it.
     pub fn key(&self, name: &str) -> Option<Key> {
         self.keys.find(name).map(Key)
     }
@@ -291,20 +291,22 @@ impl<'a> Node<'a> {
         }
     }
 
-    /// The node as a relationship, if the name of its class ends in `Relationship`.
+    /// The node as a relationship, if the name of one of its types ends in `Relationship`.
     pub fn relationship(self) -> Option<Relationship<'a>> {
         let is_relationship = self.document.is_relationship(self.top());
         is_relationship.then_some(Relationship(self))
     }
 
     /// The references of the node and of the objects inside of it, in the order of the document. An id that stands there twice comes twice.
+    ///
+    /// The first call after reading or after a change takes time in proportion to the whole document, as for [`Node::referrers`], [`Relationship::from`], [`Relationship::to`], [`Document::get`] and [`Document::all`].
     pub fn links(self) -> impl Iterator<Item = Link<'a>> {
         self.document.links_of(self.number, None)
     }
 
     /// The references to the node, in the order of the nodes that have them. With a repeated id, the first node gets them all.
     ///
-    /// The first call after reading or after a change takes time in proportion to the whole document.
+    /// The first call takes time as for [`Node::links`].
     pub fn referrers(self) -> impl Iterator<Item = Link<'a>> {
         self.document.referrers_of(self.number)
     }

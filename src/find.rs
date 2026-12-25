@@ -50,6 +50,8 @@ impl std::error::Error for WrongRevision {}
 
 impl Hits {
     /// The nodes with a value that holds the text, in the order of `@graph`.
+    ///
+    /// The iterator borrows the hits too, so keep them in a variable of their own.
     pub fn nodes<'a>(
         &self,
         document: &'a Document,

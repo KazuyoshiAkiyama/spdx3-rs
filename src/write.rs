@@ -47,7 +47,7 @@ pub struct WriteOptions {
 impl WriteOptions {
     /// Sets the number of spaces for each level. With 0 there is no white space.
     ///
-    /// With more, a document of deep nesting can become 2,000 times as long, so do not indent what a stranger sent.
+    /// Deep nesting can make the text thousands of times as long, so do not indent what a stranger sent.
     pub fn indent(mut self, spaces: u8) -> WriteOptions {
         self.indent = spaces;
         self

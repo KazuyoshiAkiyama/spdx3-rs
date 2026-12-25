@@ -237,7 +237,7 @@ impl Root {
 pub struct ReadReport {
     /// Bytes that are not UTF-8 were read as U+FFFD.
     pub replaced_utf8: bool,
-    /// Numbers that a 64-bit floating-point number cannot hold. [`JsonForm::Source`] keeps them, and [`JsonForm::JavaScript`] does not.
+    /// Numbers whose value changes in a 64-bit floating-point number and back. [`JsonForm::Source`] keeps them, and [`JsonForm::JavaScript`] does not.
     pub inexact_numbers: u64,
     /// Values that are not in the document because their object had the same key again.
     pub repeated_keys: u64,
@@ -268,9 +268,9 @@ impl Identity {
     }
 }
 
-/// An SPDX 3 document: the objects of `@graph`, which are called nodes here, in one store.
+/// An SPDX 3 document: the objects of `@graph`, which are called nodes here.
 ///
-/// It can be shared between threads. A clone is cheap, because it shares what was read.
+/// It can be shared between threads. A clone shares most of what was read.
 ///
 /// ```
 /// use spdx3_rs::Document;

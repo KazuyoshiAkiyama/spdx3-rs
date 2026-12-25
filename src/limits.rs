@@ -11,13 +11,13 @@ pub const DEPTH: usize = 2_000;
 /// Nodes, also those that were removed.
 pub const NODES: usize = 0x0fff_ffff;
 
-/// Different ids, and as many different other strings and numbers.
+/// Different ids, and as many different other strings and numbers. Of those that changes bring, equal ones count again.
 pub const STRINGS: usize = 0x0fff_ffff;
 
-/// Bytes of different ids, and as many of different other strings and numbers. Where addresses have 32 bits, the memory ends before.
+/// Bytes of the strings that [`STRINGS`] counts, for ids and for the others. Where addresses have 32 bits, the memory ends before.
 pub const TEXT_BYTES: usize = u32::MAX as usize;
 
-/// Values in all nodes together. An object or array counts as two, and beside what it holds.
+/// Values in all nodes together. An object or array counts as two, beside what it holds. What changes brought counts too, also after it was replaced or taken back.
 pub const VALUES: usize = 0x0fff_ffff;
 
 const _: () = assert!(NODES <= MAX && STRINGS <= MAX && VALUES <= MAX);

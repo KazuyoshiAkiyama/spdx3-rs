@@ -29,7 +29,7 @@
 //! # Ok::<(), spdx3_rs::ReadError>(())
 //! ```
 //!
-//! The SPDX 3 form of JSON-LD is read as it stands. Short ids are not expanded, and other contexts are not applied; [`ReadReport::standard_context`] tells when that matters.
+//! The SPDX 3 form of JSON-LD is read as it stands. Short ids are not expanded, and other contexts are not applied. [`ReadReport::standard_context`] tells whether the context is an official one.
 //! A document is not validated: unknown classes, properties and values are kept.
 
 #![deny(missing_docs)]
