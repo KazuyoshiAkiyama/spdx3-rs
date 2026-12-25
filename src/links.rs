@@ -9,7 +9,7 @@ use crate::build::Role;
 use crate::column::Links;
 use crate::intern::Table;
 use crate::store::*;
-use crate::value::{Key, Node, Text};
+use crate::value::{Key, Node, Text, TextId};
 
 /// What a node refers to, or what refers to it.
 #[derive(Debug, Clone, Copy)]
@@ -174,6 +174,15 @@ impl Index {
     }
 }
 
+/// The hash of an id in two parts, wherever it is split.
+fn hash_id(table: &Table, start: &[u8], end: &[u8]) -> u32 {
+    let (start, end) = match end {
+        b"" => start.split_at(prefix_length(start)),
+        _ => (start, end),
+    };
+    table.hash(end, table.hash(start, 0))
+}
+
 impl Document {
     pub(crate) fn index(&self) -> &Index {
         self.index.get_or_init(|| Index::new(self).into())
@@ -308,10 +317,38 @@ impl Document {
             .map(|node| Node::new(self, node))
     }
 
+    /// All nodes whose id is a string of the document, as [`Document::all`] gives them. The number leads to them without a search for the string.
+    ///
+    /// Unstable: it can change before version 1.0.
+    ///
+    /// ```
+    /// # let json = br#"{"@graph": [{"type": "Bom", "rootElement": ["urn:a"]}, {"type": "Person", "spdxId": "urn:a"}]}"#;
+    /// # let document = spdx3_rs::Document::from_slice(json)?;
+    /// use spdx3_rs::Value;
+    ///
+    /// let bom = document.nodes().next().unwrap().object();
+    /// let Some(Value::Array(roots)) = bom.get("rootElement") else { panic!() };
+    /// let root = roots.iter().next().unwrap().as_text().unwrap();
+    /// assert!(document.with_id(root.id()).next().unwrap().is("Person"));
+    /// # Ok::<(), spdx3_rs::ReadError>(())
+    /// ```
+    pub fn with_id(&self, id: TextId) -> impl Iterator<Item = Node<'_>> {
+        let id = self.text(id).and_then(|text| {
+            let word = text.id().into();
+            match kind(word) {
+                ID => Some(payload(word) as u32),
+                _ => self.find_id(self.parts(word).0.as_bytes()),
+            }
+        });
+        id.into_iter()
+            .flat_map(|id| self.owners(id))
+            .map(|node| Node::new(self, node))
+    }
+
     /// The hash of the id with a code.
     fn id_hash(&self, table: &Table, code: u32) -> u32 {
         let (start, end) = self.parts(cell(ID, code));
-        table.hash([start, end].concat().as_bytes(), 0)
+        hash_id(table, start.as_bytes(), end.as_bytes())
     }
 
     /// The code of an id. A code that a rename gave another id is passed over.
@@ -324,7 +361,7 @@ impl Document {
             }
             table
         });
-        table.find(table.hash(id, 0), |code| {
+        table.find(hash_id(table, id, b""), |code| {
             let (start, end) = self.parts(cell(ID, code));
             id.strip_prefix(start.as_bytes()) == Some(end.as_bytes())
                 && !self.renamed.contains_key(&code)

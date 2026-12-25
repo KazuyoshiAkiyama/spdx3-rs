@@ -418,6 +418,9 @@ pub fn check(document: &Document, nodes: &[Tree]) {
         let found: Vec<_> = document.all(id).map(|node| node.at()).collect();
         assert_eq!(&found, expected);
         assert_eq!(document.get(id).unwrap().at(), expected[0]);
+        let text = document.get(id).unwrap().id().unwrap();
+        let found: Vec<_> = document.with_id(text.id()).map(|node| node.at()).collect();
+        assert_eq!(&found, expected);
     }
     assert!(document.get("no such id").is_none());
     for class in ["Element", "software_File", "x_Unknown"] {
