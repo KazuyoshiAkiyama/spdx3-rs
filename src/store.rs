@@ -298,6 +298,8 @@ pub struct Document {
     pub(crate) more_texts: Vec<Vec<u8>>,
     pub(crate) more_ids: Vec<Vec<u8>>,
     pub(crate) more_bytes: usize,
+    /// No change was ever made, so the tables hold nothing that was undone.
+    pub(crate) is_as_read: bool,
     /// All nodes there ever were.
     pub(crate) node_count: u32,
     /// Edited node -> the place of its object in `pattern`, or NONE if it is removed.
@@ -354,6 +356,7 @@ impl Document {
             more_texts: Vec::new(),
             more_ids: Vec::new(),
             more_bytes: 0,
+            is_as_read: true,
             edited: BTreeMap::new(),
             removed: Vec::new(),
             renamed: BTreeMap::new(),

@@ -293,7 +293,7 @@ fn is_text(mut bytes: &[u8]) -> bool {
 }
 
 impl Document {
-    /// The document as bytes that [`Document::from_image`] reads faster than JSON. What edits left behind is not in them, and [`NodeId`](crate::NodeId)s do not survive.
+    /// The document as bytes that [`Document::from_image`] reads faster than JSON. What was undone or replaced is not in them, and [`NodeId`](crate::NodeId)s do not survive.
     ///
     /// Unstable: only the same version of this library reads them for sure. To keep or exchange a document, write JSON.
     ///
@@ -308,7 +308,7 @@ impl Document {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn to_image(&self) -> Vec<u8> {
-        if !self.edited.is_empty() || !self.renamed.is_empty() {
+        if !self.is_as_read {
             return self.rebuilt().to_image();
         }
         let base = &self.base;

@@ -661,6 +661,28 @@ fn an_image_gives_the_same_document() {
     }
 }
 
+#[test]
+fn an_image_holds_nothing_that_was_undone_or_refused() {
+    let mut document = graph(&[r#"{"spdxId":"urn:a","name":"x"}"#]);
+    let image = document.to_image();
+    let node = document.nth(0).unwrap().at();
+    let mut change = Change::new();
+    change
+        .set(node, "secret key", r#"{"secret name":["secret"]}"#)
+        .rename(node, "urn:secret/1")
+        .append(r#"{"secret":1}"#);
+    let mut refused = change.clone();
+    document
+        .apply(refused.set(node, "x", "{").clone())
+        .unwrap_err();
+    assert_eq!(document.to_image(), image);
+    let mut undo = document.apply(change).unwrap();
+    assert_ne!(document.to_image(), image);
+    document.revert(&mut undo).unwrap();
+    assert_eq!(document.to_image(), image);
+    assert_eq!(document.clone().to_image(), image);
+}
+
 /// Uses all tables of a document that a damaged image gave.
 fn use_all(mut document: Document) {
     let json = source(&document);
