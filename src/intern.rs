@@ -78,7 +78,10 @@ impl Interner {
         if self.len() == self.max_strings {
             return Err(ReadError::TooLarge(Limit::Strings));
         }
-        if text.len() > self.max_bytes - self.bytes.len() {
+        // Where addresses have 32 bits, the memory ends before `max_bytes`.
+        if text.len() > self.max_bytes - self.bytes.len()
+            || self.bytes.try_reserve(text.len()).is_err()
+        {
             return Err(ReadError::TooLarge(Limit::TextBytes));
         }
         self.bytes.extend_from_slice(text);
