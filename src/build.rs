@@ -8,8 +8,9 @@ use std::hash::{BuildHasher, RandomState};
 use std::io::Read;
 use std::sync::Arc;
 
-use crate::column::{Column, MAX};
+use crate::column::Column;
 use crate::intern::Interner;
+use crate::limits::{NODES, VALUES};
 use crate::read::{Consumer, Event, Limit, Parser, ReadError};
 use crate::schema;
 use crate::store::*;
@@ -124,7 +125,12 @@ impl Keys {
         self.shapes.text(shape as u32)
     }
 
-    /// JavaScript lists the keys in another order.
+    /// Some key is there twice.
+    pub fn repeats(&self, shape: usize) -> bool {
+        self.facts[shape].repeats
+    }
+
+    /// Some key is an array index, which JavaScript lists first.
     pub fn has_index(&self, shape: usize) -> bool {
         self.facts[shape].has_index
     }
@@ -183,7 +189,7 @@ impl Cells {
 
     /// Whether the value is whole after this event.
     pub fn event(&mut self, event: Event<'_>, codes: &mut impl Codes) -> Result<bool, ReadError> {
-        if self.cells.len() > MAX {
+        if self.cells.len() > VALUES {
             return Err(ReadError::TooLarge(Limit::Values));
         }
         let word = match event {
@@ -204,7 +210,7 @@ impl Cells {
                     Some(from) => {
                         let shape = codes.keys().shape(&self.keys[from..])?;
                         self.keys.truncate(from);
-                        self.repeats |= codes.keys().facts[shape as usize].repeats;
+                        self.repeats |= codes.keys().repeats(shape as usize);
                         cell(OBJECT, shape)
                     }
                 };
@@ -281,7 +287,7 @@ impl Cells {
             let next = |&at: &usize| Some(after(&from, at)).filter(|&at| at < end);
             let mut values: Vec<_> =
                 std::iter::successors(Some(at + 2).filter(|&at| at < end), next).collect();
-            if kind(word) == OBJECT && keys.facts[payload(word)].repeats {
+            if kind(word) == OBJECT && keys.repeats(payload(word)) {
                 let shape = keys.of_shape(payload(word)).as_chunks::<4>().0.to_vec();
                 let order = key_order(&shape, JsonForm::Source);
                 dropped += (shape.len() - order.len()) as u64;
@@ -340,6 +346,8 @@ struct Builder {
     group_of: Vec<u32>,
     /// The codes of the strings of all nodes, in the order of the text.
     leaves: Vec<u32>,
+    /// The cells of all nodes.
+    cells: usize,
     repeated_keys: u64,
 }
 
@@ -360,6 +368,7 @@ impl Builder {
             widths: Vec::new(),
             group_of: Vec::new(),
             leaves: Vec::new(),
+            cells: 0,
             repeated_keys: 0,
         }
     }
@@ -402,10 +411,11 @@ impl Builder {
             }
             at = end;
         }
-        if self.group_of.len() == MAX {
+        if self.group_of.len() == NODES {
             return Err(ReadError::TooLarge(Limit::Nodes));
         }
-        if self.leaves.len() > MAX {
+        self.cells += cells.len();
+        if self.cells > VALUES {
             return Err(ReadError::TooLarge(Limit::Values));
         }
         let group = self.patterns.code(&self.pattern, 0)?;
@@ -460,7 +470,7 @@ impl Builder {
         };
         let pattern = pattern.as_chunks().0.iter();
         let pattern = pattern.map(|&word| u32::from_le_bytes(word)).collect();
-        Document::from_base(base, codes.keys, pattern, self.seed)
+        Document::from_base(base, codes.keys, pattern, self.cells, self.seed)
     }
 }
 

@@ -42,6 +42,7 @@ mod column;
 mod find;
 mod image;
 mod intern;
+pub mod limits;
 mod links;
 mod number;
 mod read;

@@ -7,10 +7,8 @@ use std::borrow::Cow;
 use std::fmt;
 
 use crate::block;
+use crate::limits::DEPTH;
 use crate::number;
-
-/// Objects and arrays inside each other, the root included.
-pub const MAX_DEPTH: usize = 2000;
 
 /// Why a text is not read as an SPDX 3 document.
 #[derive(Debug)]
@@ -36,7 +34,7 @@ pub enum ReadError {
         /// The place of the item in `@graph`, from 0 on.
         position: u64,
     },
-    /// More than 2,000 objects and arrays lie inside each other.
+    /// More objects and arrays lie inside each other than [`limits::DEPTH`](crate::limits::DEPTH).
     TooDeep {
         /// The place in bytes of the bracket that opens one level too many.
         offset: u64,
@@ -49,15 +47,15 @@ pub enum ReadError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Limit {
-    /// The bytes that [`Reader::max_bytes`](crate::Reader::max_bytes) allows.
+    /// What [`Reader::max_bytes`](crate::Reader::max_bytes) allows.
     InputBytes,
-    /// 268,435,455 nodes.
+    /// [`limits::NODES`](crate::limits::NODES)
     Nodes,
-    /// 268,435,455 different ids, or as many different other strings and numbers.
+    /// [`limits::STRINGS`](crate::limits::STRINGS)
     Strings,
-    /// 4 GiB of different ids, or of different other strings and numbers. Where addresses have 32 bits, the memory ends before.
+    /// [`limits::TEXT_BYTES`](crate::limits::TEXT_BYTES)
     TextBytes,
-    /// 268,435,455 values.
+    /// [`limits::VALUES`](crate::limits::VALUES)
     Values,
 }
 
@@ -74,7 +72,7 @@ impl fmt::Display for ReadError {
                 write!(f, "item {position} of @graph is not an object")
             }
             ReadError::TooDeep { offset } => {
-                write!(f, "more than {MAX_DEPTH} levels at byte {offset}")
+                write!(f, "more than {DEPTH} levels at byte {offset}")
             }
             ReadError::TooLarge(limit) => write!(f, "past the limit of {limit:?}"),
         }
@@ -248,7 +246,7 @@ impl Parser {
                     continue;
                 }
                 (Next::Value | Next::ValueOrEnd, b'{' | b'[') => {
-                    if self.depth + self.open.len() == MAX_DEPTH {
+                    if self.depth + self.open.len() == DEPTH {
                         return Err(ReadError::TooDeep { offset });
                     }
                     let (container, next, event) = if byte == b'{' {
@@ -639,10 +637,10 @@ mod tests {
     #[test]
     fn the_depth_has_a_limit() {
         let nested = |depth| ["[".repeat(depth), "]".repeat(depth)].concat();
-        assert!(read_whole(nested(MAX_DEPTH).as_bytes()).is_ok());
-        let offset = MAX_DEPTH as u64;
+        assert!(read_whole(nested(DEPTH).as_bytes()).is_ok());
+        let offset = DEPTH as u64;
         let too_deep = Err(ReadError::TooDeep { offset });
-        assert_eq!(read_whole(nested(MAX_DEPTH + 1).as_bytes()), too_deep);
+        assert_eq!(read_whole(nested(DEPTH + 1).as_bytes()), too_deep);
         assert_eq!(read_whole("[".repeat(4 << 20).as_bytes()), too_deep);
     }
 

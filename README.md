@@ -31,7 +31,7 @@ What you can rely on:
 
 - A document that is read and written keeps its order, its numbers as they are spelled, and properties that SPDX does not define. White space is not kept. Of a repeated key, only the last value stays; `ReadReport` counts what was lost.
 - A change is made whole or not at all, and can be undone.
-- Input that is not a document gives an error. Nesting has a limit of 2,000 levels. `Reader::max_bytes` limits the size of the input.
+- Input that is not a document gives an error. Nesting and sizes have limits, which the module `limits` lists. `Reader::max_bytes` sets one for the size of the input.
 
 The library does not validate documents, convert other formats, read SPDX 2 documents, or process JSON-LD in general: it does not expand short ids or apply other contexts. To get a value as a type of your own, give the text of `Value` to a JSON library, for example `serde_json::from_str(&value.to_string())`.
 

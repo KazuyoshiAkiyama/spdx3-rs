@@ -5,10 +5,8 @@
 
 use std::hash::{DefaultHasher, Hasher};
 
-use crate::column::MAX;
+use crate::limits::{STRINGS, TEXT_BYTES};
 use crate::read::{Limit, ReadError};
-
-const MAX_BYTES: usize = u32::MAX as usize;
 
 /// Distinct pairs of a string and a word beside it. Their codes count up from 0 in the order of the first use.
 #[derive(Clone)]
@@ -38,8 +36,8 @@ impl Interner {
             besides: Vec::new(),
             hashes: Vec::new(),
             table: vec![0; 1024],
-            max_strings: MAX,
-            max_bytes: MAX_BYTES,
+            max_strings: STRINGS,
+            max_bytes: TEXT_BYTES,
         }
     }
 

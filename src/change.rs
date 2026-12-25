@@ -8,8 +8,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::build::{Cells, Codes, Keys};
-use crate::column::MAX;
 use crate::find::WrongRevision;
+use crate::limits::{NODES, STRINGS, TEXT_BYTES, VALUES};
 use crate::read::{Consumer, Event, Limit, Parser, ReadError};
 use crate::store::*;
 use crate::value::NodeId;
@@ -168,8 +168,13 @@ pub enum EditError {
         /// The number of the node.
         at: NodeId,
     },
-    /// The document is one object without `@graph`, so nodes cannot come or go. [`Change::root`] gives it a `@graph`.
+    /// The document is one object without `@graph`. So nodes cannot come or go, and the object keeps its `type` and gets no property `@graph`. [`Change::root`] gives the document a `@graph`.
     NoGraph {
+        /// The number of the operation in the change, from 0 on.
+        operation: usize,
+    },
+    /// The JSON of [`Change::root`] has no `@graph`, or one with nodes.
+    NoEmptyGraph {
         /// The number of the operation in the change, from 0 on.
         operation: usize,
     },
@@ -186,6 +191,9 @@ impl fmt::Display for EditError {
             }
             EditError::NoGraph { operation } => {
                 write!(f, "operation {operation}: the document has no @graph")
+            }
+            EditError::NoEmptyGraph { operation } => {
+                write!(f, "operation {operation}: the root has no empty @graph")
             }
             EditError::WrongRevision => WrongRevision.fmt(f),
         }
@@ -224,12 +232,12 @@ impl Codes for Document {
 }
 
 /// Makes the cells of one value for a document.
-struct Value<'a> {
+struct ValueReader<'a> {
     cells: Cells,
     document: &'a mut Document,
 }
 
-impl Consumer for Value<'_> {
+impl Consumer for ValueReader<'_> {
     fn event(&mut self, event: Event<'_>) -> Result<(), ReadError> {
         self.cells.event(event, self.document).map(|_| ())
     }
@@ -265,6 +273,7 @@ impl Document {
                     Refusal::Json(error) => EditError::Json { operation, error },
                     Refusal::NoNode(at) => EditError::NoNode { operation, at },
                     Refusal::NoGraph => EditError::NoGraph { operation },
+                    Refusal::NoEmptyGraph => EditError::NoEmptyGraph { operation },
                 });
             }
         }
@@ -313,17 +322,21 @@ impl Document {
         let (at, edit) = match operation {
             Operation::Root(json) => {
                 let read = Document::from_slice(json.as_bytes())?;
-                self.root = Some(read.root.ok_or(ReadError::NoGraphOrType)?);
-                // Nodes would be lost here without a word.
-                if read.node_count > 0 {
-                    return Err(ReadError::GraphNotArray.into());
+                if read.root.is_none() || !read.is_empty() {
+                    return Err(Refusal::NoEmptyGraph);
                 }
+                if self.root.is_none() {
+                    for node in self.nodes() {
+                        self.check_depth(node.top(), read.node_depth())?;
+                    }
+                }
+                self.root = read.root;
                 return Ok(());
             }
             Operation::Append(json) => {
                 self.root.as_ref().ok_or(Refusal::NoGraph)?;
                 let node = self.node_count;
-                if node as usize >= MAX {
+                if node as usize >= NODES {
                     return Err(ReadError::TooLarge(Limit::Nodes).into());
                 }
                 let slot = self.object(&json)?;
@@ -337,21 +350,27 @@ impl Document {
         };
         let top = self.top(at.0).ok_or(Refusal::NoNode(at))?;
         undo.changed.push(at);
+        let depth = self.node_depth() + 1;
         let slot = match edit {
             Edit::Set(key, json) => {
-                let value = self.value_of(&key, &json, 3)?;
+                let value = self.value_of(&key, &json, depth)?;
                 self.with_member(top, &key, Some(value))?
             }
             Edit::Unset(key) => self.with_member(top, &key, None)?,
             Edit::Insert(key, json) => {
-                let last = self.value_of(&key, &json, 4)?;
+                let last = self.value_of(&key, &json, depth + 1)?;
                 let before = self.keys.find(&key).and_then(|key| self.member(top, key));
                 let before = match before {
-                    Some(value) => value,
-                    None => self.write(&[cell(ARRAY, 0), 2])?,
+                    Some(value) => {
+                        if kind(self.word(value)) == OBJECT {
+                            self.check_depth(value, depth + 1)?;
+                        }
+                        value
+                    }
+                    None => self.push_cells(&[cell(ARRAY, 0), 2])?,
                 };
                 self.grown.push(Grown { before, last });
-                let grown = self.write(&[cell(GROWN, self.grown.len() as u32 - 1)])?;
+                let grown = self.push_cells(&[cell(GROWN, self.grown.len() as u32 - 1)])?;
                 self.with_member(top, &key, Some(grown))?
             }
             Edit::Replace(json) => self.object(&json)?,
@@ -361,6 +380,9 @@ impl Document {
             }
             Edit::Rename(id) => return self.rename(at, top, &id, undo),
         };
+        if self.root.is_none() && !self.can_be_root(Spot::own(slot)) {
+            return Err(Refusal::NoGraph);
+        }
         let before = exchange(&mut self.edited, at.0, Some(slot));
         undo.edited.entry(at.0).or_insert(before);
         Ok(())
@@ -368,7 +390,7 @@ impl Document {
 
     fn rename(&mut self, at: NodeId, top: Spot, id: &str, undo: &mut Undo) -> Result<(), Refusal> {
         let Some(old) = self.id_of(top) else {
-            let value = self.value_of("spdxId", &crate::json_string(id), 3)?;
+            let value = self.value_of("spdxId", &crate::json_string(id), 1)?;
             let slot = self.with_member(top, "spdxId", Some(value))?;
             let before = exchange(&mut self.edited, at.0, Some(slot));
             undo.edited.entry(at.0).or_insert(before);
@@ -386,31 +408,41 @@ impl Document {
         Ok(())
     }
 
-    /// Keeps the strings within the limits of the reader, so that `to_image` can make the tables again.
+    /// Keeps the strings within the limits of the reader, so that `rebuilt` can read them again.
     fn check_room(&mut self, count: usize, text: &[u8]) -> Result<(), ReadError> {
-        if count >= MAX {
+        if count >= STRINGS {
             return Err(ReadError::TooLarge(Limit::Strings));
         }
-        let read = self.base.texts.bytes.len().max(self.base.tails.bytes.len());
-        if read + self.more_bytes + text.len() > u32::MAX as usize {
+        let base = &self.base;
+        let read = [&base.texts, &base.tails, &base.prefixes].map(|strings| strings.bytes.len());
+        let read = read.into_iter().max().unwrap_or_default();
+        if text.len() > TEXT_BYTES.saturating_sub(read + self.more_bytes) {
             return Err(ReadError::TooLarge(Limit::TextBytes));
         }
         self.more_bytes += text.len();
         Ok(())
     }
 
-    /// Appends cells to the pattern, whose leaves are strings and not columns.
-    fn write(&mut self, cells: &[u32]) -> Result<Spot, ReadError> {
-        if self.pattern.len() + cells.len() > PAYLOAD as usize {
+    /// Appends cells to the pattern, within the limits of the reader. Their leaves are strings and not columns.
+    fn push_cells(&mut self, cells: &[u32]) -> Result<Spot, ReadError> {
+        if cells.len() > VALUES - self.cells {
             return Err(ReadError::TooLarge(Limit::Values));
         }
+        self.cells += cells.len();
         let slot = self.pattern.len() as u32;
         self.pattern.extend_from_slice(cells);
-        Ok(Spot {
-            slot,
-            first: 0,
-            rows: 0,
-        })
+        Ok(Spot::own(slot))
+    }
+
+    /// Refuses a value of the document that would be too deep inside `depth` objects and arrays. The offset of the error is one in the JSON of the value.
+    fn check_depth(&self, value: Spot, depth: usize) -> Result<(), ReadError> {
+        struct Nothing;
+        impl Consumer for Nothing {
+            fn event(&mut self, _: Event<'_>) -> Result<(), ReadError> {
+                Ok(())
+            }
+        }
+        Parser::at_depth(depth).push(&self.json_of(value), &mut Nothing)
     }
 
     /// Reads the value of a property that stands inside `depth` objects and arrays.
@@ -422,7 +454,7 @@ impl Document {
 
     fn read_value(&mut self, cells: Cells, json: &str, depth: usize) -> Result<Spot, ReadError> {
         let mut parser = Parser::at_depth(depth);
-        let mut value = Value {
+        let mut value = ValueReader {
             cells,
             document: self,
         };
@@ -430,12 +462,12 @@ impl Document {
         parser.finish(&mut value)?;
         let mut cells = value.cells;
         cells.drop_repeats(&mut self.keys)?;
-        self.write(&cells.cells)
+        self.push_cells(&cells.cells)
     }
 
     /// Reads the object of a node, and gives its place in the pattern.
     fn object(&mut self, json: &str) -> Result<u32, ReadError> {
-        let object = self.read_value(Cells::default(), json, 2)?;
+        let object = self.read_value(Cells::default(), json, self.node_depth())?;
         if kind(self.word(object)) != OBJECT {
             return Err(ReadError::RootNotObject);
         }
@@ -466,7 +498,7 @@ impl Document {
             }
             cells.push(word);
         }
-        Ok(self.write(&cells)?.slot)
+        Ok(self.push_cells(&cells)?.slot)
     }
 }
 
@@ -475,6 +507,7 @@ enum Refusal {
     Json(ReadError),
     NoNode(NodeId),
     NoGraph,
+    NoEmptyGraph,
 }
 
 impl From<ReadError> for Refusal {

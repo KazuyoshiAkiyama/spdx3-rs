@@ -316,9 +316,14 @@ impl Document {
     }
 
     fn fmt_json(&self, at: Spot, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&String::from_utf8_lossy(&self.json_of(at)))
+    }
+
+    /// The compact JSON of a value.
+    pub(crate) fn json_of(&self, at: Spot) -> Vec<u8> {
         let mut writer = Writer::new(JsonForm::Source, 0);
         self.events(at, JsonForm::Source, &mut |event| writer.event(event));
-        f.write_str(&String::from_utf8_lossy(&writer.out))
+        writer.out
     }
 }
 

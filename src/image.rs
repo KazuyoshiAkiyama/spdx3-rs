@@ -6,9 +6,9 @@
 use std::fmt;
 
 use crate::build::{Keys, keys_of, random_seed};
-use crate::column::{Bits, Column, MAX, Packer, unfold};
+use crate::column::{Bits, Column, Packer, unfold};
+use crate::limits::{DEPTH, NODES, STRINGS, TEXT_BYTES, VALUES};
 use crate::number::is_number;
-use crate::read::MAX_DEPTH;
 use crate::schema_table::REFERENCE_KEYS;
 use crate::store::*;
 
@@ -155,10 +155,10 @@ impl<'a> Input<'a> {
         Err(ImageError::Damaged)
     }
 
-    /// The number of things that follow, each of at least 1 byte. So nothing can ask for much more memory than the image takes.
-    fn count(&mut self) -> Read<usize> {
+    /// The number of things that follow, at most `most` and each of at least 1 byte. So nothing can ask for much more memory than the image takes.
+    fn count(&mut self, most: usize) -> Read<usize> {
         let count = self.number()?;
-        check(count <= MAX as u64 && count <= self.0.len() as u64)?;
+        check(count <= most as u64 && count <= self.0.len() as u64)?;
         Ok(count as usize)
     }
 
@@ -186,7 +186,7 @@ impl<'a> Input<'a> {
     }
 
     fn strings(&mut self) -> Read<Strings> {
-        let count = self.count()?;
+        let count = self.count(STRINGS)?;
         let mut lengths = Input(self.0);
         for _ in 0..count {
             self.number()?;
@@ -205,7 +205,7 @@ impl<'a> Input<'a> {
                 };
                 bytes.extend(self.take(length / 2)?.iter().flat_map(digits));
             }
-            check(bytes.len() <= u32::MAX as usize)?;
+            check(bytes.len() <= TEXT_BYTES)?;
         }
         starts.push(bytes.len() as u32);
         bytes.shrink_to_fit();
@@ -226,9 +226,9 @@ impl<'a> Input<'a> {
         for (at, name) in (0..).zip(names.iter()) {
             check(keys.code(name).is_ok_and(|code| code == at))?;
         }
-        for shape in 0..self.count()? as u32 {
+        for shape in 0..self.count(STRINGS)? as u32 {
             let mut list = Vec::new();
-            for _ in 0..self.count()? {
+            for _ in 0..self.count(VALUES)? {
                 list.extend(self.below(names.count)?.to_le_bytes());
             }
             check(keys.shape(&list).is_ok_and(|code| code == shape))?;
@@ -236,8 +236,8 @@ impl<'a> Input<'a> {
         Ok(keys)
     }
 
-    /// Reads the cells of the first node of a group, and gives the kinds of its strings.
-    fn pattern(&mut self, keys: &Keys, pattern: &mut Vec<u32>) -> Read<Vec<u32>> {
+    /// Reads the cells of the first node of a group, which stands inside `depth` objects and arrays, and gives the kinds of its strings.
+    fn pattern(&mut self, keys: &Keys, depth: usize, pattern: &mut Vec<u32>) -> Read<Vec<u32>> {
         let mut leaves = Vec::new();
         // The open objects and arrays: the place of each, and the number of values that are missing.
         let mut open: Vec<(usize, u64)> = Vec::new();
@@ -255,8 +255,13 @@ impl<'a> Input<'a> {
                 }
                 OBJECT | ARRAY => {
                     let is_object = word_kind == OBJECT;
-                    let end = if is_object { keys.shape_count() } else { MAX };
-                    check(rest < end as u64 && open.len() < MAX_DEPTH)?;
+                    let end = if is_object {
+                        keys.shape_count()
+                    } else {
+                        VALUES
+                    };
+                    check(rest < end as u64 && depth + open.len() < DEPTH)?;
+                    check(!is_object || !keys.repeats(rest as usize))?;
                     let of_shape = || keys.of_shape(rest as usize).len() as u64 / 4;
                     open.push((pattern.len(), if is_object { of_shape() } else { rest }));
                     pattern.extend([cell(word_kind, rest as u32), 0]);
@@ -411,13 +416,14 @@ impl Document {
             .collect::<Read<_>>()?;
         let texts = input.strings()?;
 
+        let depth = if root.count > 0 { 2 } else { 0 };
         let mut pattern = Vec::new();
         let mut groups = Vec::new();
-        for _ in 0..input.count()? {
+        for _ in 0..input.count(NODES)? {
             let slot = pattern.len() as u32;
-            groups.push((slot, input.pattern(&keys, &mut pattern)?));
+            groups.push((slot, input.pattern(&keys, depth, &mut pattern)?));
         }
-        let node_count = input.count()?;
+        let node_count = input.count(NODES)?;
         let group_of = (0..node_count).map(|_| input.below(groups.len()));
         let group_of = group_of.collect::<Read<Vec<_>>>()?;
         let mut rows = vec![0; groups.len()];
@@ -426,6 +432,7 @@ impl Document {
         let mut literals = Bits::new(texts.count);
         let mut values = Packer::new();
         let mut first = 0;
+        let mut cells = 0;
         let mut tops = Vec::with_capacity(groups.len());
         for ((slot, leaves), &rows) in groups.iter().zip(&rows) {
             check(rows > 0)?;
@@ -434,8 +441,10 @@ impl Document {
                 first,
                 rows,
             });
+            cells += u64::from(rows) * u64::from(pattern[*slot as usize + 1]);
+            check(cells <= VALUES as u64)?;
             for &leaf in leaves {
-                check(rows as usize <= input.0.len() && (first + rows) as usize <= MAX)?;
+                check(rows as usize <= input.0.len())?;
                 first += rows;
                 let end = if leaf == ID { tails.count } else { texts.count };
                 let mut last = 0;
@@ -464,7 +473,7 @@ impl Document {
             prefix_of,
             prefixes,
         };
-        let mut document = Document::from_base(base, keys, pattern, seed);
+        let mut document = Document::from_base(base, keys, pattern, cells as usize, seed);
         if root.count == 1 {
             let read = Document::from_slice(root.get(0)).map_err(|_| ImageError::Damaged)?;
             check(read.is_empty() && read.root.is_some())?;
@@ -472,6 +481,8 @@ impl Document {
         } else {
             // Without a root, the document is its one node.
             check(root.count == 0 && node_count == 1)?;
+            let top = document.base.groups[0];
+            check(document.can_be_root(top))?;
         }
         report.standard_context = document.has_standard_context();
         document.report = report;

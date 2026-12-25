@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use crate::cases::{cases, fixtures};
+use crate::limits::{DEPTH, VALUES};
 use crate::random::Random;
 use crate::schema::{is_reference, is_subclass};
 use crate::tree::{Tree, parse};
@@ -489,9 +490,13 @@ fn a_root_without_a_graph_is_the_node() {
     assert!(!document.report().standard_context);
 
     let ann = document.get("urn:a").unwrap().at();
+    // What is refused would have no nodes, or could not be read again.
     for change in [
         Change::new().append("{}").clone(),
         Change::new().remove(ann).clone(),
+        Change::new().unset(ann, "type").clone(),
+        Change::new().replace(ann, r#"{"name":"x"}"#).clone(),
+        Change::new().set(ann, "@graph", "[]").clone(),
     ] {
         let error = document.apply(change).unwrap_err();
         assert!(matches!(error, EditError::NoGraph { operation: 0 }));
@@ -843,11 +848,11 @@ fn a_change_is_made_whole_or_not_at_all() {
         ),
         (
             |change, _, _| _ = change.root(r#"{"type":1}"#),
-            "operation 5: the root has neither @graph nor type",
+            "operation 5: the root has no empty @graph",
         ),
         (
             |change, _, _| _ = change.root(r#"{"@graph":[{}]}"#),
-            "operation 5: @graph is not an array",
+            "operation 5: the root has no empty @graph",
         ),
     ];
     let revision = document.revision();
@@ -878,10 +883,12 @@ fn an_edit_cannot_nest_deeper_than_the_reader_allows() {
     let nested = |depth| ["[".repeat(depth), "]".repeat(depth)].concat();
     for (most, edit) in [
         (
-            1_997,
+            DEPTH - 3,
             (|change, at, json| _ = change.set(at, "x", json)) as fn(&mut Change, NodeId, &str),
         ),
-        (1_996, |change, at, json| _ = change.insert(at, "y", json)),
+        (DEPTH - 4, |change, at, json| {
+            _ = change.insert(at, "y", json)
+        }),
     ] {
         let mut change = Change::new();
         edit(&mut change, node, &nested(most + 1));
@@ -896,6 +903,57 @@ fn an_edit_cannot_nest_deeper_than_the_reader_allows() {
         edit(&mut change, node, &nested(most));
         document.apply(change).unwrap();
         read(&source(&document));
+    }
+}
+
+/// An insert makes an array of an object, and a new root goes around it. Both put it deeper.
+#[test]
+fn a_value_that_moves_deeper_stays_within_the_limit() {
+    let object = |levels| [r#"{"a":"#.repeat(levels), "1".into(), "}".repeat(levels)].concat();
+    // The levels around the object after the change.
+    type Edit = fn(&mut Change, NodeId);
+    let insert: Edit = |change, at| _ = change.insert(at, "x", "1");
+    let new_root: Edit = |change, _| _ = change.root(r#"{"@graph":[]}"#);
+    for (edit, has_graph, around) in [(insert, true, 4), (insert, false, 2), (new_root, false, 3)] {
+        for (levels, is_right) in [(DEPTH - around, true), (DEPTH - around + 1, false)] {
+            let node = format!(r#"{{"type":"Person","x":{}}}"#, object(levels));
+            let mut document = if has_graph {
+                graph(&[node])
+            } else {
+                read(&node)
+            };
+            let json = source(&document);
+            let mut change = Change::new();
+            edit(&mut change, document.nth(0).unwrap().at());
+            match document.apply(change) {
+                Ok(_) => assert!(is_right),
+                Err(EditError::Json { error, .. }) => {
+                    assert!(!is_right && matches!(error, ReadError::TooDeep { .. }));
+                    assert_eq!(source(&document), json);
+                }
+                Err(error) => panic!("{error}"),
+            }
+            read(&source(&document));
+            document.to_image();
+        }
+    }
+}
+
+#[test]
+fn what_an_image_cannot_hold_is_an_error_of_the_edit() {
+    let mut document = graph(&["{}"]);
+    let append = || Change::new().append(r#"{"a":[1,null]}"#).clone();
+    // An object and an array count as two values each.
+    document.cells = VALUES - 6;
+    document.apply(append()).unwrap();
+    for (cells, refused) in [(VALUES - 5, true), (VALUES - 6, false)] {
+        document.cells = cells;
+        let is_refused = match document.apply(append()) {
+            Err(EditError::Json { error, .. }) => error == ReadError::TooLarge(Limit::Values),
+            _ => false,
+        };
+        assert_eq!(is_refused, refused);
+        document.to_image();
     }
 }
 
@@ -994,7 +1052,11 @@ fn a_damaged_image_is_an_error_or_a_document_that_works() {
     let mut errors = 0;
     for round in 0..6_000 {
         let nodes = maker.nodes(10);
-        let image = graph(&nodes).to_image();
+        let document = match round % 5 {
+            0 => read(&format!(r#"{{"type":"Bom","x":[{}]}}"#, nodes.join(","))),
+            _ => graph(&nodes),
+        };
+        let image = document.to_image();
         let mut damaged = image.clone();
         match round % 4 {
             0 => damaged.truncate(random.below(image.len())),

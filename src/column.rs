@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-/// The most strings, nodes or values of a document. Below it, the offsets of a `Column` and of `Links` fit into their bits.
+/// The most numbers in a `Column` or entries in `Links`. Below it, their offsets fit into the bits.
 pub const MAX: usize = 0x0fff_ffff;
 
 const BLOCK: usize = 128;

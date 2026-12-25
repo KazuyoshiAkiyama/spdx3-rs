@@ -91,6 +91,17 @@ pub struct Spot {
     pub rows: u32,
 }
 
+impl Spot {
+    /// A place in the pattern whose leaves are the values.
+    pub fn own(slot: u32) -> Spot {
+        Spot {
+            slot,
+            first: 0,
+            rows: 0,
+        }
+    }
+}
+
 /// The group and the row of each node. A block of 128 nodes has a table of its groups, each with the row where the block begins, and a node has the number of its group in that table.
 pub struct Places {
     local: Vec<u8>,
@@ -264,6 +275,8 @@ pub struct Document {
     pub(crate) base: Arc<Base>,
     pub(crate) keys: Keys,
     pub(crate) pattern: Vec<u32>,
+    /// The cells of all nodes that were read, and of all edits.
+    pub(crate) cells: usize,
     pub(crate) moved_values: Vec<Spot>,
     pub(crate) grown: Vec<Grown>,
     /// The strings that edits brought. Their codes follow those of `base`.
@@ -315,12 +328,19 @@ impl Document {
         Document::from_slice(json.as_bytes()).expect("this is a document")
     }
 
-    pub(crate) fn from_base(base: Base, keys: Keys, pattern: Vec<u32>, seed: u64) -> Document {
+    pub(crate) fn from_base(
+        base: Base,
+        keys: Keys,
+        pattern: Vec<u32>,
+        cells: usize,
+        seed: u64,
+    ) -> Document {
         Document {
             node_count: base.places.count() as u32,
             base: Arc::new(base),
             keys,
             pattern,
+            cells,
             moved_values: Vec::new(),
             grown: Vec::new(),
             more_texts: Vec::new(),
@@ -369,15 +389,25 @@ impl Document {
         schema::VERSIONS.iter().any(|version| standard(version))
     }
 
+    /// The objects and arrays around a node.
+    pub(crate) fn node_depth(&self) -> usize {
+        if self.root.is_some() { 2 } else { 0 }
+    }
+
+    /// Whether an object can stand as the root without a `@graph`.
+    pub(crate) fn can_be_root(&self, top: Spot) -> bool {
+        let has = |name| {
+            let key = self.keys.find(name);
+            key.is_some_and(|key| self.member(top, key).is_some())
+        };
+        has("type") && !has("@graph")
+    }
+
     /// The object of a node, or None after its removal.
     pub(crate) fn top(&self, node: u32) -> Option<Spot> {
         match self.edited.get(&node) {
             Some(&NONE) => None,
-            Some(&slot) => Some(Spot {
-                slot,
-                first: 0,
-                rows: 0,
-            }),
+            Some(&slot) => Some(Spot::own(slot)),
             None => {
                 let places = &self.base.places;
                 let at = node as usize;
