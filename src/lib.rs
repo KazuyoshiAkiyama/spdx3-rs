@@ -11,7 +11,7 @@
 mod block;
 #[cfg_attr(not(test), expect(dead_code))]
 mod intern;
-#[cfg_attr(not(test), expect(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 mod number;
 #[cfg_attr(not(test), expect(dead_code))]
 mod read;

@@ -12,7 +12,7 @@ use plain::Block;
 const SIZE: usize = 16;
 
 /// The first place from `from` on where `hit` marks a byte, or the length of `bytes`.
-/// `hit` has to mark zeros, because they follow the end of `bytes` in the last block.
+/// Zeros follow the end of `bytes` in the last block.
 #[inline(always)]
 fn find(bytes: &[u8], from: usize, mut hit: impl FnMut(Block) -> u32) -> usize {
     let mut at = from;
