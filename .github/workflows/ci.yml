@@ -23,9 +23,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
-      - run: cargo +stable fmt --all --check
+      - run: cargo +stable fmt --check
       - run: cargo +stable clippy --all-targets --locked -- -D warnings
-      - run: cargo +stable clippy -p xtask --locked -- -D warnings
       - run: cargo +stable test --locked
 
   generated-files:
@@ -37,8 +36,7 @@ jobs:
         run: |
           sed -nE 's/^\| `([^`]+)` .* `([0-9a-f]{64})` \|$/\2  \1/p' SOURCES.md > "$RUNNER_TEMP/sums"
           sha256sum --check --strict "$RUNNER_TEMP/sums"
-      - run: rustup toolchain install stable --profile minimal
-      - run: cargo +stable run --locked -p xtask
+      - run: node tests/schema_table.mjs
       - run: node tests/stringify.mjs
       - run: git diff --exit-code
 

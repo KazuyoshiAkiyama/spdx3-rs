@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: (MIT OR Apache-2.0) AND Community-Spec-1.0
 // SPDX-FileComment: Extracted from the SPDX 3.0.1 JSON Schema, which names no copyright holder.
 
-//! `cargo run -p xtask` writes this file.
+//! `node tests/schema_table.mjs` writes this file.
 
 /// The properties whose strings are ids, in order.
 pub const REFERENCE_KEYS: &[&str] = &[
@@ -48,7 +48,7 @@ pub const REFERENCE_KEYS: &[&str] = &[
     "verifiedUsing",
 ];
 
-/// Each class with its parent, in order.
+/// Each class or enumeration with its parent, in order.
 pub const CLASSES: &[(&str, Option<&str>)] = &[
     ("Agent", Some("Element")),
     ("Annotation", Some("Element")),

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Kazuyoshi Akiyama
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! A JSON value in memory. The library does not contain it: the tests and `xtask` use it.
+//! A JSON value in memory. Only the tests use it.
 
 use crate::read::{Consumer, Event, Parser, ReadError};
 
