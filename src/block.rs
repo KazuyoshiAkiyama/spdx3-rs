@@ -42,6 +42,14 @@ pub fn string_stop(bytes: &[u8], from: usize, ascii: &mut bool) -> usize {
     })
 }
 
+/// How often a byte is in `bytes`.
+pub fn count(bytes: &[u8], byte: u8) -> u32 {
+    let (blocks, rest) = bytes.as_chunks();
+    let same = |block| Block::load(block).equal(Block::splat(byte)).high_bits();
+    let in_blocks: u32 = blocks.iter().map(|block| same(block).count_ones()).sum();
+    in_blocks + rest.iter().filter(|&&other| other == byte).count() as u32
+}
+
 /// The first place from `from` on that holds `needle`, with ASCII letters equal in both cases. `needle` is not empty.
 pub fn find_text(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
     let last = needle.len() - 1;
@@ -244,6 +252,8 @@ mod tests {
             assert_eq!(string_stop(&bytes, from, &mut ascii), expected);
             assert!(!ascii || bytes[from..expected].is_ascii());
             assert!(ascii || !bytes[from..].is_ascii());
+            let quotes = bytes.iter().filter(|&&byte| byte == b'"').count();
+            assert_eq!(count(&bytes, b'"') as usize, quotes);
         }
     }
 

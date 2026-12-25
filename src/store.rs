@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use crate::block::string_stop;
+use crate::block::{count, string_stop};
 use crate::build::{Keys, Role};
 use crate::change::Revision;
 use crate::column::{Bits, Column};
@@ -179,8 +179,7 @@ impl Places {
     /// The row at the start of the block, and one for each earlier node of the group in the block.
     fn row(&self, node: usize) -> u32 {
         let earlier = &self.local[node / BLOCK * BLOCK..node];
-        let same = |&&other: &&u8| other == self.local[node];
-        self.entry(node)[1] + earlier.iter().filter(same).count() as u32
+        self.entry(node)[1] + count(earlier, self.local[node])
     }
 
     /// The places in `members` of the nodes of a group.
