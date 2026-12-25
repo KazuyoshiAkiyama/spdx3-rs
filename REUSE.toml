@@ -10,3 +10,44 @@ path = "Cargo.lock"
 precedence = "override"
 SPDX-FileCopyrightText = "2026 Kazuyoshi Akiyama"
 SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "schema/spdx-json-schema-3.0.1.json"
+precedence = "override"
+SPDX-FileCopyrightText = "NOASSERTION"
+SPDX-License-Identifier = "Community-Spec-1.0"
+SPDX-FileComment = "The source names no copyright holder. The SPDX specification says that its earlier parts are under CC-BY-3.0, but not which parts."
+
+# tests/fixtures/SOURCES.md gives the source of each fixture.
+
+[[annotations]]
+path = "tests/fixtures/spdx3tohtml/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Kazuyoshi Akiyama"
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "tests/fixtures/spdx-examples/**"
+precedence = "override"
+SPDX-FileCopyrightText = "Contributors to the spdx-examples project"
+SPDX-License-Identifier = "CC0-1.0"
+
+[[annotations]]
+path = "tests/fixtures/spdx-spec/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2010-2024, The Linux Foundation and its Contributors, including SPDX Model contributions from OMG and its Contributors"
+SPDX-License-Identifier = "Community-Spec-1.0"
+
+[[annotations]]
+path = "tests/fixtures/spdx-3-model/**"
+precedence = "override"
+SPDX-FileCopyrightText = "NOASSERTION"
+SPDX-License-Identifier = "Community-Spec-1.0"
+SPDX-FileComment = "The source names no copyright holder. The SPDX specification says that its earlier parts are under CC-BY-3.0, but not which parts."
+
+[[annotations]]
+path = "tests/fixtures/zephyr/**"
+precedence = "override"
+SPDX-FileCopyrightText = "NOASSERTION"
+SPDX-License-Identifier = "CC0-1.0"
+SPDX-FileComment = "The source names no copyright holder."

@@ -27,6 +27,16 @@ jobs:
       - run: cargo +stable clippy --all-targets --locked -- -D warnings
       - run: cargo +stable test --locked
 
+  generated-files:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: The fixtures and the schema are the files that SOURCES.md names
+        working-directory: tests/fixtures
+        run: |
+          sed -nE 's/^\| `([^`]+)` .* `([0-9a-f]{64})` \|$/\2  \1/p' SOURCES.md > "$RUNNER_TEMP/sums"
+          sha256sum --check --strict "$RUNNER_TEMP/sums"
+
   wasm:
     runs-on: ubuntu-latest
     strategy:
