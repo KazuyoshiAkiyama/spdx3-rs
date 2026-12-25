@@ -1,24 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Kazuyoshi Akiyama
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Scans of bytes in blocks of 16. The three forms of `Block` give equal results.
-
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-use sse2::Block;
+//! Scans of bytes in blocks of 16. The two forms of `Block` give equal results.
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use simd128::Block;
 
-#[cfg(not(any(
-    all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "wasm32", target_feature = "simd128")
-)))]
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 use plain::Block;
 
 const SIZE: usize = 16;
 
 /// The first place from `from` on where `hit` marks a byte, or the length of `bytes`.
-/// `hit` sees each block once, and the last block has zeros after the end of `bytes`.
+/// `hit` has to mark zeros, because they follow the end of `bytes` in the last block.
 #[inline(always)]
 fn find(bytes: &[u8], from: usize, mut hit: impl FnMut(Block) -> u32) -> usize {
     let mut at = from;
@@ -32,10 +26,8 @@ fn find(bytes: &[u8], from: usize, mut hit: impl FnMut(Block) -> u32) -> usize {
     let rest = bytes.get(at..).unwrap_or_default();
     let mut block = [0; SIZE];
     block[..rest.len()].copy_from_slice(rest);
-    let end = 1 << rest.len();
-    bytes
-        .len()
-        .min(at + (hit(Block::load(&block)) | end).trailing_zeros() as usize)
+    let hits = hit(Block::load(&block));
+    bytes.len().min(at + hits.trailing_zeros() as usize)
 }
 
 /// The first quote, backslash or control character. `ascii` stays true only if every byte before it is ASCII.
@@ -127,59 +119,6 @@ fn find_long(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
     None
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[allow(unsafe_code)]
-mod sse2 {
-    //! SAFETY of every `unsafe` here: the intrinsics need SSE2, and this module exists only in builds that require it.
-    //! The load reads 16 bytes without an alignment, and its argument is a reference to 16 bytes.
-
-    use core::arch::x86_64::*;
-
-    #[derive(Clone, Copy)]
-    pub struct Block(__m128i);
-
-    impl Block {
-        #[inline(always)]
-        pub fn load(bytes: &[u8; 16]) -> Block {
-            Block(unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) })
-        }
-        #[inline(always)]
-        pub fn splat(byte: u8) -> Block {
-            Block(unsafe { _mm_set1_epi8(byte as i8) })
-        }
-        /// 0xFF where the bytes are equal, else 0.
-        #[inline(always)]
-        pub fn equal(self, other: Block) -> Block {
-            Block(unsafe { _mm_cmpeq_epi8(self.0, other.0) })
-        }
-        /// 0xFF where the byte of `self` is less, without a sign.
-        #[inline(always)]
-        pub fn less(self, other: Block) -> Block {
-            // SSE2 compares only with a sign, so both sides move by 128.
-            let sign = Block::splat(128);
-            Block(unsafe {
-                _mm_cmplt_epi8(
-                    _mm_xor_si128(self.0, sign.0),
-                    _mm_xor_si128(other.0, sign.0),
-                )
-            })
-        }
-        #[inline(always)]
-        pub fn or(self, other: Block) -> Block {
-            Block(unsafe { _mm_or_si128(self.0, other.0) })
-        }
-        #[inline(always)]
-        pub fn and(self, other: Block) -> Block {
-            Block(unsafe { _mm_and_si128(self.0, other.0) })
-        }
-        /// Bit n is the highest bit of byte n.
-        #[inline(always)]
-        pub fn high_bits(self) -> u32 {
-            unsafe { _mm_movemask_epi8(self.0) as u32 }
-        }
-    }
-}
-
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[allow(unsafe_code)]
 mod simd128 {
@@ -221,13 +160,7 @@ mod simd128 {
     }
 }
 
-#[cfg(any(
-    test,
-    not(any(
-        all(target_arch = "x86_64", target_feature = "sse2"),
-        all(target_arch = "wasm32", target_feature = "simd128")
-    ))
-))]
+#[cfg(any(test, not(all(target_arch = "wasm32", target_feature = "simd128"))))]
 mod plain {
     use core::array::from_fn;
 
@@ -243,6 +176,7 @@ mod plain {
         pub fn splat(byte: u8) -> Block {
             Block([byte; 16])
         }
+        /// 0xFF where the bytes are equal, else 0.
         #[inline(always)]
         pub fn equal(self, other: Block) -> Block {
             Block(from_fn(
@@ -251,6 +185,7 @@ mod plain {
                 },
             ))
         }
+        /// 0xFF where the byte of `self` is less, unsigned.
         #[inline(always)]
         pub fn less(self, other: Block) -> Block {
             Block(from_fn(
@@ -265,6 +200,7 @@ mod plain {
         pub fn and(self, other: Block) -> Block {
             Block(from_fn(|at| self.0[at] & other.0[at]))
         }
+        /// Bit n is the highest bit of byte n.
         #[inline(always)]
         pub fn high_bits(self) -> u32 {
             (0..16).fold(0, |bits, at| bits | u32::from(self.0[at] >> 7) << at)
@@ -316,8 +252,6 @@ mod tests {
                 }};
             }
             let expected = results!(plain);
-            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            assert_eq!(results!(sse2), expected, "{a:?} {b:?}");
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             assert_eq!(results!(simd128), expected, "{a:?} {b:?}");
             let bits = |hit: &dyn Fn(usize) -> bool| {
