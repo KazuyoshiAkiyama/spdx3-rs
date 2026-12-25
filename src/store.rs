@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::block::{count, string_stop};
-use crate::build::{Keys, Role};
+use crate::build::{Keys, Role, keys_of};
 use crate::change::Revision;
 use crate::column::{Bits, Column};
 use crate::find::Lowered;
@@ -432,8 +432,8 @@ impl Document {
 
     /// The node with a number, or None if it was removed.
     pub fn node(&self, at: NodeId) -> Option<Node<'_>> {
-        self.top(at.0)?;
-        Some(Node::new(self, at.0))
+        let is_there = at.0 < self.node_count && self.edited.get(&at.0) != Some(&NONE);
+        is_there.then(|| Node::new(self, at.0))
     }
 
     /// The place of a node in `@graph`, from 0 on. It becomes smaller when a node before it is removed.
@@ -619,9 +619,29 @@ impl Document {
 
     /// The value under a key of an object.
     pub(crate) fn member(&self, object: Spot, key: u32) -> Option<Spot> {
-        self.children(object)
-            .find(|&(other, _)| other == key)
-            .map(|(_, value)| value)
+        let word = self.pattern[object.slot as usize];
+        if kind(word) != OBJECT {
+            return None;
+        }
+        // Without `children`, because this is what most calls for a value end in.
+        let mut keys = keys_of(self.keys.of_shape(payload(word)));
+        let place = keys.position(|other| other == key)?;
+        let first = object.slot as usize + 2;
+        let slot = (0..place).fold(first, |slot, _| after(&self.pattern, slot));
+        Some(self.at_slot(slot, object))
+    }
+
+    /// The value at a place in the pattern of an object or array.
+    #[inline(always)]
+    fn at_slot(&self, slot: usize, within: Spot) -> Spot {
+        let word = self.pattern[slot];
+        match kind(word) {
+            ELSEWHERE => self.moved_values[payload(word)],
+            _ => Spot {
+                slot: slot as u32,
+                ..within
+            },
+        }
     }
 
     /// The value under a name in an object.
@@ -713,13 +733,9 @@ impl Iterator for Children<'_> {
             self.keys = rest;
         }
         let pattern = &self.document.pattern;
-        let mut value = self.at;
-        self.at.slot = after(pattern, value.slot as usize) as u32;
-        let word = pattern[value.slot as usize];
-        if kind(word) == ELSEWHERE {
-            value = self.document.moved_values[payload(word)];
-        }
-        Some((key, value))
+        let slot = self.at.slot as usize;
+        self.at.slot = after(pattern, slot) as u32;
+        Some((key, self.document.at_slot(slot, self.at)))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
