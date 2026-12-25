@@ -16,15 +16,17 @@ use crate::value::{Node, NodeId, TextId};
 /// What [`Document::find`] found. It belongs to one state of the document.
 ///
 /// ```
-/// use spdx3_rs::Document;
+/// use spdx3_rs::{Change, Document};
 ///
 /// let json = br#"{"@graph": [{"type": "Person", "name": "Ann"}, {"type": "Person", "name": "Bo"}]}"#;
-/// let document = Document::from_slice(json)?;
+/// let mut document = Document::from_slice(json)?;
 /// let hits = document.find("AN");
 /// assert_eq!(hits.nodes(&document).unwrap().count(), 1);
 ///
-/// let other = Document::from_slice(json)?;
-/// assert!(hits.nodes(&other).is_err());
+/// let mut change = Change::new();
+/// change.append(r#"{"type": "Person", "name": "Dan"}"#);
+/// document.apply(change)?;
+/// assert!(hits.nodes(&document).is_err());
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub struct Hits {

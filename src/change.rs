@@ -1,9 +1,142 @@
 // SPDX-FileCopyrightText: 2026 Kazuyoshi Akiyama
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The states of a document.
+//! Changes of a document, and the way back.
 
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use crate::build::{Cells, Codes, Keys};
+use crate::column::MAX;
+use crate::find::WrongRevision;
+use crate::read::{Consumer, Event, Limit, Parser, ReadError};
 use crate::store::*;
+use crate::value::NodeId;
+
+/// A list of changes that a document makes together, or not at all.
+///
+/// Values are given as JSON; [`json_string`](crate::json_string) makes the JSON of a string. A wrong one is an error of [`Document::apply`].
+///
+/// ```
+/// use spdx3_rs::{Change, Document, json_string};
+///
+/// let json = br#"{"@graph": [{"type": "Person", "spdxId": "urn:a", "name": "Ann"}]}"#;
+/// let mut document = Document::from_slice(json)?;
+/// let ann = document.get("urn:a").unwrap().at();
+///
+/// let mut change = Change::new();
+/// change.set(ann, "name", &json_string("Ann \"A.\" Lee")).unset(ann, "comment");
+/// change.append(r#"{"type": "Person", "spdxId": "urn:b", "name": "Bo"}"#);
+/// let mut undo = document.apply(change)?;
+/// assert_eq!(document.node(ann).unwrap().object().text("name").unwrap(), "Ann \"A.\" Lee");
+///
+/// document.revert(&mut undo)?;
+/// assert_eq!(document.len(), 1);
+/// document.revert(&mut undo)?; // Now this is the redo.
+/// assert_eq!(document.len(), 2);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct Change(Vec<Operation>);
+
+#[derive(Debug, Clone)]
+enum Operation {
+    Root(String),
+    Append(String),
+    Node(NodeId, Edit),
+}
+
+#[derive(Debug, Clone)]
+enum Edit {
+    Set(String, String),
+    Unset(String),
+    Insert(String, String),
+    Replace(String),
+    Remove,
+    Rename(String),
+}
+
+impl Change {
+    /// No change yet.
+    pub fn new() -> Change {
+        Change::default()
+    }
+
+    fn add(&mut self, at: NodeId, edit: Edit) -> &mut Change {
+        self.0.push(Operation::Node(at, edit));
+        self
+    }
+
+    /// Replaces the root object, but not its nodes: `json` has an empty `@graph`, as in [`Document::root_json`].
+    pub fn root(&mut self, json: &str) -> &mut Change {
+        self.0.push(Operation::Root(json.into()));
+        self
+    }
+
+    /// Sets a property of a node. A new one comes last. If it is the id, the references to it stay: [`Change::rename`] moves them.
+    pub fn set(&mut self, at: NodeId, key: &str, json: &str) -> &mut Change {
+        self.add(at, Edit::Set(key.into(), json.into()))
+    }
+
+    /// Takes a property of a node away, if it is there.
+    pub fn unset(&mut self, at: NodeId, key: &str) -> &mut Change {
+        self.add(at, Edit::Unset(key.into()))
+    }
+
+    /// Puts one more item at the end of an array. A property that is missing becomes an array with the item, and one that is no array becomes an array with its value and the item.
+    pub fn insert(&mut self, at: NodeId, key: &str, json: &str) -> &mut Change {
+        self.add(at, Edit::Insert(key.into(), json.into()))
+    }
+
+    /// Replaces the object of a node. The node keeps its place and its number.
+    pub fn replace(&mut self, at: NodeId, json: &str) -> &mut Change {
+        self.add(at, Edit::Replace(json.into()))
+    }
+
+    /// Puts a node at the end of `@graph`. [`Undo::changed`] tells its number.
+    pub fn append(&mut self, json: &str) -> &mut Change {
+        self.0.push(Operation::Append(json.into()));
+        self
+    }
+
+    /// Removes a node. References to it stay.
+    pub fn remove(&mut self, at: NodeId) -> &mut Change {
+        self.add(at, Edit::Remove)
+    }
+
+    /// Gives a node another id, and moves all references to it. Every node with the old id gets the new one. If a node has the new id already, the references name the first of both.
+    pub fn rename(&mut self, at: NodeId, id: &str) -> &mut Change {
+        self.add(at, Edit::Rename(id.into()))
+    }
+}
+
+/// The way back from a change, and after [`Document::revert`] the way forward again. See [`Change`].
+pub struct Undo {
+    /// The document that it belongs to.
+    identity: u64,
+    /// The state of the document that it needs, and the one that it leads to.
+    from: Revision,
+    to: Revision,
+    changed: Vec<NodeId>,
+    /// What the maps of the document had for each changed key, None for no entry.
+    edited: BTreeMap<u32, Option<u32>>,
+    renamed: BTreeMap<u32, Option<u32>>,
+    root: Option<Arc<Root>>,
+}
+
+impl Undo {
+    /// The nodes that the operations on nodes were for, in their order. So an append tells the number of its node.
+    pub fn changed(&self) -> &[NodeId] {
+        &self.changed
+    }
+}
+
+impl fmt::Debug for Undo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Undo({:?})", self.changed)
+    }
+}
 
 /// A state of a document. Equal ones mean equal content, and no other state ever gets the same.
 ///
@@ -17,11 +150,335 @@ impl Revision {
     }
 }
 
+/// Why a change was not made. The document is as before.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum EditError {
+    /// The JSON of an operation cannot be used.
+    Json {
+        /// The number of the operation in the change, from 0 on.
+        operation: usize,
+        /// What is wrong with the JSON.
+        error: ReadError,
+    },
+    /// The node of an operation is not there.
+    NoNode {
+        /// The number of the operation in the change, from 0 on.
+        operation: usize,
+        /// The number of the node.
+        at: NodeId,
+    },
+    /// The document is one object without `@graph`, so nodes cannot come or go. [`Change::root`] gives it a `@graph`.
+    NoGraph {
+        /// The number of the operation in the change, from 0 on.
+        operation: usize,
+    },
+    /// The [`Undo`] is for another state or another document.
+    WrongRevision,
+}
+
+impl fmt::Display for EditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EditError::Json { operation, error } => write!(f, "operation {operation}: {error}"),
+            EditError::NoNode { operation, at } => {
+                write!(f, "operation {operation}: there is no node {}", at.0)
+            }
+            EditError::NoGraph { operation } => {
+                write!(f, "operation {operation}: the document has no @graph")
+            }
+            EditError::WrongRevision => WrongRevision.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for EditError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            EditError::Json { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// The strings of an edit go behind those that were read.
+impl Codes for Document {
+    fn keys(&mut self) -> &mut Keys {
+        &mut self.keys
+    }
+
+    fn text(&mut self, text: &[u8]) -> Result<u32, ReadError> {
+        let code = self.base.texts.count + self.more_texts.len();
+        self.check_room(code, text)?;
+        self.more_texts.push(text.to_vec());
+        Ok(code as u32)
+    }
+
+    fn id(&mut self, text: &[u8]) -> Result<u32, ReadError> {
+        if let Some(code) = self.find_id(text) {
+            return Ok(code);
+        }
+        self.check_room(self.id_count(), text)?;
+        Ok(self.add_id(text))
+    }
+}
+
+/// Makes the cells of one value for a document.
+struct Value<'a> {
+    cells: Cells,
+    document: &'a mut Document,
+}
+
+impl Consumer for Value<'_> {
+    fn event(&mut self, event: Event<'_>) -> Result<(), ReadError> {
+        self.cells.event(event, self.document).map(|_| ())
+    }
+}
+
+/// What to put back into a map: the value it had, or None for no entry.
+fn exchange(map: &mut BTreeMap<u32, u32>, key: u32, value: Option<u32>) -> Option<u32> {
+    match value {
+        Some(value) => map.insert(key, value),
+        None => map.remove(&key),
+    }
+}
+
 impl Document {
-    /// The present state. An edit gives another one.
+    /// Makes a change, and gives the way back.
+    ///
+    /// The time depends on the change and on the number of nodes that were edited before, not on the size of the document. But the next search for an id or for referrers takes time in proportion to it, so put changes that belong together into one [`Change`].
+    pub fn apply(&mut self, change: Change) -> Result<Undo, EditError> {
+        let mut undo = Undo {
+            identity: self.identity.number(),
+            from: Revision::next(),
+            to: self.revision,
+            changed: Vec::new(),
+            edited: BTreeMap::new(),
+            renamed: BTreeMap::new(),
+            root: self.root.clone(),
+        };
+        for (operation, change) in change.0.into_iter().enumerate() {
+            if let Err(error) = self.operate(change, &mut undo) {
+                self.exchange(&mut undo);
+                self.enter(undo.to);
+                return Err(match error {
+                    Refusal::Json(error) => EditError::Json { operation, error },
+                    Refusal::NoNode(at) => EditError::NoNode { operation, at },
+                    Refusal::NoGraph => EditError::NoGraph { operation },
+                });
+            }
+        }
+        self.enter(undo.from);
+        Ok(undo)
+    }
+
+    /// Takes a change back, or makes it again if it was taken back. Changes are taken back in the opposite order.
+    ///
+    /// After an error, neither the document nor `undo` has changed.
+    pub fn revert(&mut self, undo: &mut Undo) -> Result<(), EditError> {
+        if undo.identity != self.identity.number() || undo.from != self.revision {
+            return Err(EditError::WrongRevision);
+        }
+        self.exchange(undo);
+        std::mem::swap(&mut undo.from, &mut undo.to);
+        self.enter(undo.from);
+        Ok(())
+    }
+
+    /// The present state. [`Document::revert`] brings the old one back.
     ///
     /// Unstable: it can change before version 1.0.
     pub fn revision(&self) -> Revision {
         self.revision
+    }
+
+    fn exchange(&mut self, undo: &mut Undo) {
+        for (&node, state) in &mut undo.edited {
+            *state = exchange(&mut self.edited, node, *state);
+        }
+        for (&id, state) in &mut undo.renamed {
+            *state = exchange(&mut self.renamed, id, *state);
+        }
+        std::mem::swap(&mut self.root, &mut undo.root);
+    }
+
+    fn enter(&mut self, revision: Revision) {
+        self.revision = revision;
+        self.index.take();
+        let removed = self.edited.iter().filter(|&(_, &slot)| slot == NONE);
+        self.removed = removed.map(|(&node, _)| node).collect();
+    }
+
+    fn operate(&mut self, operation: Operation, undo: &mut Undo) -> Result<(), Refusal> {
+        let (at, edit) = match operation {
+            Operation::Root(json) => {
+                let read = Document::from_slice(json.as_bytes())?;
+                self.root = Some(read.root.ok_or(ReadError::NoGraphOrType)?);
+                // Nodes would be lost here without a word.
+                if read.node_count > 0 {
+                    return Err(ReadError::GraphNotArray.into());
+                }
+                return Ok(());
+            }
+            Operation::Append(json) => {
+                self.root.as_ref().ok_or(Refusal::NoGraph)?;
+                let node = self.node_count;
+                if node as usize >= MAX {
+                    return Err(ReadError::TooLarge(Limit::Nodes).into());
+                }
+                let slot = self.object(&json)?;
+                self.node_count += 1;
+                undo.changed.push(NodeId(node));
+                undo.edited.insert(node, Some(NONE));
+                self.edited.insert(node, slot);
+                return Ok(());
+            }
+            Operation::Node(at, edit) => (at, edit),
+        };
+        let top = self.top(at.0).ok_or(Refusal::NoNode(at))?;
+        undo.changed.push(at);
+        let slot = match edit {
+            Edit::Set(key, json) => {
+                let value = self.value_of(&key, &json, 3)?;
+                self.with_member(top, &key, Some(value))?
+            }
+            Edit::Unset(key) => self.with_member(top, &key, None)?,
+            Edit::Insert(key, json) => {
+                let last = self.value_of(&key, &json, 4)?;
+                let before = self.keys.find(&key).and_then(|key| self.member(top, key));
+                let before = match before {
+                    Some(value) => value,
+                    None => self.write(&[cell(ARRAY, 0), 2])?,
+                };
+                self.grown.push(Grown { before, last });
+                let grown = self.write(&[cell(GROWN, self.grown.len() as u32 - 1)])?;
+                self.with_member(top, &key, Some(grown))?
+            }
+            Edit::Replace(json) => self.object(&json)?,
+            Edit::Remove => {
+                self.root.as_ref().ok_or(Refusal::NoGraph)?;
+                NONE
+            }
+            Edit::Rename(id) => return self.rename(at, top, &id, undo),
+        };
+        let before = exchange(&mut self.edited, at.0, Some(slot));
+        undo.edited.entry(at.0).or_insert(before);
+        Ok(())
+    }
+
+    fn rename(&mut self, at: NodeId, top: Spot, id: &str, undo: &mut Undo) -> Result<(), Refusal> {
+        let Some(old) = self.id_of(top) else {
+            let value = self.value_of("spdxId", &crate::json_string(id), 3)?;
+            let slot = self.with_member(top, "spdxId", Some(value))?;
+            let before = exchange(&mut self.edited, at.0, Some(slot));
+            undo.edited.entry(at.0).or_insert(before);
+            return Ok(());
+        };
+        let old = payload(self.word(old)) as u32;
+        let new = self.id(id.as_bytes())?;
+        // The second one keeps the way from the cells short when a node is renamed many times.
+        for code in [self.current(old), old] {
+            if code != new {
+                let before = self.renamed.insert(code, new);
+                undo.renamed.entry(code).or_insert(before);
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps the strings within the limits of the reader, so that `to_image` can make the tables again.
+    fn check_room(&mut self, count: usize, text: &[u8]) -> Result<(), ReadError> {
+        if count >= MAX {
+            return Err(ReadError::TooLarge(Limit::Strings));
+        }
+        let read = self.base.texts.bytes.len().max(self.base.tails.bytes.len());
+        if read + self.more_bytes + text.len() > u32::MAX as usize {
+            return Err(ReadError::TooLarge(Limit::TextBytes));
+        }
+        self.more_bytes += text.len();
+        Ok(())
+    }
+
+    /// Appends cells to the pattern, whose leaves are strings and not columns.
+    fn write(&mut self, cells: &[u32]) -> Result<Spot, ReadError> {
+        if self.pattern.len() + cells.len() > PAYLOAD as usize {
+            return Err(ReadError::TooLarge(Limit::Values));
+        }
+        let slot = self.pattern.len() as u32;
+        self.pattern.extend_from_slice(cells);
+        Ok(Spot {
+            slot,
+            first: 0,
+            rows: 0,
+        })
+    }
+
+    /// Reads the value of a property that stands inside `depth` objects and arrays.
+    fn value_of(&mut self, key: &str, json: &str, depth: usize) -> Result<Spot, ReadError> {
+        let key = self.keys.code(key.as_bytes())?;
+        let cells = Cells::under(self.keys.role(key));
+        self.read_value(cells, json, depth)
+    }
+
+    fn read_value(&mut self, cells: Cells, json: &str, depth: usize) -> Result<Spot, ReadError> {
+        let mut parser = Parser::at_depth(depth);
+        let mut value = Value {
+            cells,
+            document: self,
+        };
+        parser.push(json.as_bytes(), &mut value)?;
+        parser.finish(&mut value)?;
+        let mut cells = value.cells;
+        cells.drop_repeats(&mut self.keys)?;
+        self.write(&cells.cells)
+    }
+
+    /// Reads the object of a node, and gives its place in the pattern.
+    fn object(&mut self, json: &str) -> Result<u32, ReadError> {
+        let object = self.read_value(Cells::default(), json, 2)?;
+        if kind(self.word(object)) != OBJECT {
+            return Err(ReadError::RootNotObject);
+        }
+        Ok(object.slot)
+    }
+
+    /// Writes an object with one property set or taken away. The other values stay where they are.
+    fn with_member(&mut self, top: Spot, key: &str, value: Option<Spot>) -> Result<u32, ReadError> {
+        let key = self.keys.code(key.as_bytes())?;
+        let mut members: Vec<_> = self.children(top).collect();
+        match (members.iter().position(|&(other, _)| other == key), value) {
+            (Some(at), Some(value)) => members[at].1 = value,
+            (Some(at), None) => _ = members.remove(at),
+            (None, Some(value)) => members.push((key, value)),
+            (None, None) => {}
+        }
+        let shape: Vec<_> = members
+            .iter()
+            .flat_map(|(key, _)| key.to_le_bytes())
+            .collect();
+        let shape = self.keys.shape(&shape)?;
+        let mut cells = vec![cell(OBJECT, shape), members.len() as u32 + 2];
+        for (_, value) in members {
+            let mut word = self.word(value);
+            if is_container(word) {
+                word = cell(ELSEWHERE, self.moved_values.len() as u32);
+                self.moved_values.push(value);
+            }
+            cells.push(word);
+        }
+        Ok(self.write(&cells)?.slot)
+    }
+}
+
+/// An `EditError` without the number of the operation.
+enum Refusal {
+    Json(ReadError),
+    NoNode(NodeId),
+    NoGraph,
+}
+
+impl From<ReadError> for Refusal {
+    fn from(error: ReadError) -> Refusal {
+        Refusal::Json(error)
     }
 }

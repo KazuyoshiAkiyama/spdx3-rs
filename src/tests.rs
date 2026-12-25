@@ -479,11 +479,33 @@ fn answers_are_those_of_a_walk() {
 #[test]
 fn a_root_without_a_graph_is_the_node() {
     let json = r#"{"@context":"https://example.org","type":"Person","spdxId":"urn:a"}"#;
-    let document = read(json);
+    let mut document = read(json);
     assert_eq!((document.len(), document.root_json()), (1, None));
     assert!(document.get("urn:a").unwrap().is("Agent"));
     assert_eq!(source(&document), json);
     assert!(!document.report().standard_context);
+
+    let ann = document.get("urn:a").unwrap().at();
+    for change in [
+        Change::new().append("{}").clone(),
+        Change::new().remove(ann).clone(),
+    ] {
+        let error = document.apply(change).unwrap_err();
+        assert!(matches!(error, EditError::NoGraph { operation: 0 }));
+    }
+    let mut change = Change::new();
+    change
+        .root(r#"{"x":[1],"@graph":[]}"#)
+        .unset(ann, "@context")
+        .append("{}");
+    let mut undo = document.apply(change).unwrap();
+    assert_eq!(document.root_json(), Some(r#"{"x":[1],"@graph":[]}"#));
+    assert_eq!(
+        source(&document),
+        r#"{"x":[1],"@graph":[{"type":"Person","spdxId":"urn:a"},{}]}"#
+    );
+    document.revert(&mut undo).unwrap();
+    assert_eq!(source(&document), json);
 }
 
 #[test]
@@ -587,6 +609,332 @@ fn texts_compare_by_content() {
     );
 }
 
+// Edits.
+
+/// The nodes that the document should have, by number.
+type Model = Vec<Option<Tree>>;
+
+fn members(model: &mut Model, at: usize) -> &mut Vec<(Vec<u8>, Tree)> {
+    match &mut model[at] {
+        Some(Tree::Object(members)) => members,
+        _ => panic!(),
+    }
+}
+
+/// Gives the ids under id keys their new names.
+fn rename(tree: &mut Tree, is_id: bool, old: &str, new: &str) {
+    match tree {
+        Tree::Text(text) if is_id && text == old.as_bytes() => *text = new.into(),
+        Tree::Array(items) => items
+            .iter_mut()
+            .for_each(|item| rename(item, is_id, old, new)),
+        Tree::Object(members) => {
+            for (key, value) in members {
+                let key = String::from_utf8_lossy(key);
+                rename(
+                    value,
+                    is_reference(&key) || ["spdxId", "@id"].contains(&&*key),
+                    old,
+                    new,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Adds one random operation to the change, and makes it in the model.
+fn operate(maker: &mut Maker, model: &mut Model, change: &mut Change) {
+    let there: Vec<_> = (0..model.len()).filter(|&at| model[at].is_some()).collect();
+    let tree = |json: &str| {
+        let tree = parse(json.as_bytes()).unwrap();
+        parse(tree.json(JsonForm::Source, 0).as_bytes()).unwrap()
+    };
+    if there.is_empty() || maker.0.below(6) == 0 {
+        let json = maker.object(3);
+        change.append(&json);
+        return model.push(Some(tree(&json)));
+    }
+    let at = there[maker.0.below(there.len())];
+    let node = NodeId::from(at as u32);
+    // As JSON writes it, and as it is.
+    let key = maker.key().replace("\\ud800", "");
+    let place = members(model, at)
+        .iter()
+        .position(|(other, _)| other == key.as_bytes());
+    match maker.0.below(8) {
+        0..2 => {
+            let json = maker.value(3);
+            change.set(node, &key, &json);
+            match place {
+                Some(place) => members(model, at)[place].1 = tree(&json),
+                None => members(model, at).push((key.into(), tree(&json))),
+            }
+        }
+        2 => {
+            change.unset(node, &key);
+            members(model, at).retain(|(other, _)| other != key.as_bytes());
+        }
+        3..5 => {
+            let json = maker.value(2);
+            change.insert(node, &key, &json);
+            match place {
+                None => members(model, at).push((key.into(), Tree::Array(vec![tree(&json)]))),
+                Some(place) => {
+                    let value = &mut members(model, at)[place].1;
+                    let mut items = value.items().to_vec();
+                    items.push(tree(&json));
+                    *value = Tree::Array(items);
+                }
+            }
+        }
+        5 => {
+            let json = maker.object(3);
+            change.replace(node, &json);
+            model[at] = Some(tree(&json));
+        }
+        6 => {
+            change.remove(node);
+            model[at] = None;
+        }
+        _ => {
+            let new = maker.id();
+            change.rename(node, &new);
+            match id_of(model[at].as_ref().unwrap()) {
+                Some(old) => {
+                    let nodes = model.iter_mut().flatten();
+                    nodes.for_each(|node| rename(node, false, &old, &new));
+                }
+                None => {
+                    let members = members(model, at);
+                    let new = Tree::Text(new.into());
+                    match members.iter_mut().find(|(key, _)| key == b"spdxId") {
+                        Some((_, value)) => *value = new,
+                        None => members.push((b"spdxId".into(), new)),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The document is what the model says, and answers as a fresh one that reads its output.
+fn check_edited(document: &Document, model: &Model) {
+    let nodes: Vec<_> = model.iter().flatten().cloned().collect();
+    check(document, &nodes);
+    let json = source(document);
+    let fresh = read(&json);
+    check(&fresh, &nodes);
+    assert_eq!(source(&fresh), json);
+}
+
+#[test]
+fn an_edited_document_equals_a_fresh_read_of_its_output() {
+    let mut maker = Maker(Random(21));
+    for round in 0..150 {
+        let mut document = graph(&maker.nodes(8));
+        let nodes = nodes_of(source(&document).as_bytes());
+        let mut states: Vec<Model> = vec![nodes.into_iter().map(Some).collect()];
+        let mut history = Vec::new();
+        for _ in 0..8 {
+            let mut model = states.last().unwrap().clone();
+            let mut change = Change::new();
+            for _ in 0..1 + maker.0.below(4) {
+                operate(&mut maker, &mut model, &mut change);
+            }
+            history.push(document.apply(change).unwrap());
+            check_edited(&document, &model);
+            states.push(model);
+        }
+        let revision = document.revision();
+        // Some way back, all the way forward, and all the way back.
+        let back = maker.0.below(9);
+        for at in (back..8).rev() {
+            document.revert(&mut history[at]).unwrap();
+            check_edited(&document, &states[at]);
+        }
+        for at in back..8 {
+            document.revert(&mut history[at]).unwrap();
+            check_edited(&document, &states[at + 1]);
+        }
+        assert_eq!(document.revision(), revision);
+        if round % 2 == 0 {
+            for at in (0..8).rev() {
+                document.revert(&mut history[at]).unwrap();
+                check_edited(&document, &states[at]);
+            }
+            // Another way forward from here.
+            let mut model = states[0].clone();
+            model.resize(document.node_count(), None);
+            let mut change = Change::new();
+            operate(&mut maker, &mut model, &mut change);
+            document.apply(change).unwrap();
+            check_edited(&document, &model);
+        }
+    }
+}
+
+impl Document {
+    /// The number that the next node gets.
+    fn node_count(&self) -> usize {
+        let mut clone = self.clone();
+        let undo = clone.apply(Change::new().append("{}").clone()).unwrap();
+        u32::from(undo.changed()[0]) as usize
+    }
+}
+
+#[test]
+fn a_change_is_made_whole_or_not_at_all() {
+    let json = r#"{"@graph":[{"spdxId":"a","to":["a"]},{"spdxId":"b"}]}"#;
+    let mut document = read(json);
+    let [a, b] = [0, 1].map(|position| document.nth(position).unwrap().at());
+    let start = || {
+        let mut change = Change::new();
+        change
+            .set(a, "x", "1")
+            .append("{}")
+            .remove(b)
+            .rename(a, "c");
+        change.root(r#"{"@graph":[],"y":1}"#);
+        change
+    };
+    type Add = fn(&mut Change, NodeId, NodeId);
+    let cases: [(Add, &str); 10] = [
+        (
+            |change, a, _| _ = change.set(a, "x", "{"),
+            "operation 5: not JSON at byte 1",
+        ),
+        (
+            |change, a, _| _ = change.set(a, "x", ""),
+            "operation 5: not JSON at byte 0",
+        ),
+        (
+            |change, a, _| _ = change.insert(a, "x", "1 2"),
+            "operation 5: not JSON at byte 2",
+        ),
+        (
+            |change, _, b| _ = change.set(b, "x", "1"),
+            "operation 5: there is no node 1",
+        ),
+        (
+            |change, _, _| _ = change.remove(NodeId::from(9)),
+            "operation 5: there is no node 9",
+        ),
+        (
+            |change, _, _| _ = change.append("[]"),
+            "operation 5: the JSON value is not an object",
+        ),
+        (
+            |change, a, _| _ = change.replace(a, "1"),
+            "operation 5: the JSON value is not an object",
+        ),
+        (
+            |change, _, _| _ = change.root("[]"),
+            "operation 5: the JSON value is not an object",
+        ),
+        (
+            |change, _, _| _ = change.root(r#"{"type":1}"#),
+            "operation 5: the root has neither @graph nor type",
+        ),
+        (
+            |change, _, _| _ = change.root(r#"{"@graph":[{}]}"#),
+            "operation 5: @graph is not an array",
+        ),
+    ];
+    let revision = document.revision();
+    for (add, expected) in cases {
+        let mut change = start();
+        add(&mut change, a, b);
+        assert_eq!(document.apply(change).unwrap_err().to_string(), expected);
+        assert_eq!(
+            (source(&document).as_str(), document.revision()),
+            (json, revision)
+        );
+        assert_eq!((document.len(), document.nth(1).unwrap().at()), (2, b));
+    }
+    let undo = document.apply(start()).unwrap();
+    let appended = document.nth(1).unwrap().at();
+    assert_eq!(undo.changed(), [a, appended, b, a]);
+    assert_eq!(
+        source(&document),
+        r#"{"@graph":[{"spdxId":"c","to":["c"],"x":1},{}],"y":1}"#
+    );
+}
+
+/// A value that is nested as deep as a document allows can be written into one and read again.
+#[test]
+fn an_edit_cannot_nest_deeper_than_the_reader_allows() {
+    let mut document = graph(&["{}"]);
+    let node = document.nth(0).unwrap().at();
+    let nested = |depth| ["[".repeat(depth), "]".repeat(depth)].concat();
+    for (most, edit) in [
+        (
+            1_997,
+            (|change, at, json| _ = change.set(at, "x", json)) as fn(&mut Change, NodeId, &str),
+        ),
+        (1_996, |change, at, json| _ = change.insert(at, "y", json)),
+    ] {
+        let mut change = Change::new();
+        edit(&mut change, node, &nested(most + 1));
+        assert!(matches!(
+            document.apply(change),
+            Err(EditError::Json {
+                error: ReadError::TooDeep { .. },
+                ..
+            })
+        ));
+        let mut change = Change::new();
+        edit(&mut change, node, &nested(most));
+        document.apply(change).unwrap();
+        read(&source(&document));
+    }
+}
+
+#[test]
+fn an_undo_or_hits_for_another_state_are_refused() {
+    let mut document = graph(&[r#"{"name":"a"}"#]);
+    let append = || Change::new().append(r#"{"name":"b"}"#).clone();
+    let hits = document.find("a");
+    let mut first = document.apply(append()).unwrap();
+    assert!(hits.nodes(&document).is_err());
+    let mut second = document.apply(append()).unwrap();
+    assert!(matches!(
+        document.revert(&mut first),
+        Err(EditError::WrongRevision)
+    ));
+    let mut clone = document.clone();
+    assert_eq!(clone.revision(), document.revision());
+    assert!(clone.revert(&mut second).is_err());
+    clone.apply(append()).unwrap();
+    assert_eq!((clone.len(), document.len()), (4, 3));
+    document.revert(&mut second).unwrap();
+    document.revert(&mut first).unwrap();
+    assert_eq!(hits.nodes(&document).unwrap().count(), 1);
+    assert!(hits.nodes(&graph(&[r#"{"name":"a"}"#])).is_err());
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_document_can_be_shared_between_threads() {
+    let nodes: Vec<_> = (0..500)
+        .map(|n| format!(r#"{{"spdxId":"urn:{n}","to":["urn:{}"]}}"#, n / 2))
+        .collect();
+    let document = graph(&nodes);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                assert_eq!(
+                    document.find("urn:49").nodes(&document).unwrap().count(),
+                    13
+                );
+                assert_eq!(document.get("urn:7").unwrap().referrers().count(), 2);
+            });
+        }
+    });
+    fn is_send<T: Send + Sync>() {}
+    is_send::<(Reader, Change, Undo, Hits, JsonPieces, ReadError, EditError)>();
+}
+
 // Time in proportion to the size: with a square of it, each of these would take minutes.
 
 #[test]
@@ -611,7 +959,7 @@ fn chains_and_trees_of_many_nodes_take_linear_time() {
     let repeated = vec![r#"{"spdxId":"urn:0","to":["urn:0"]}"#; COUNT];
     let repeated: Vec<_> = repeated.into_iter().map(String::from).collect();
     for nodes in [chain, tree, star, distinct, repeated] {
-        let document = graph(&nodes);
+        let mut document = graph(&nodes);
         let links: usize = document.nodes().map(|node| node.links().count()).sum();
         let known = document
             .nodes()
@@ -621,8 +969,48 @@ fn chains_and_trees_of_many_nodes_take_linear_time() {
         assert!(document.find("URN:0").nodes(&document).unwrap().count() > 0);
         let json = source(&document);
 
-        assert_eq!(source(&read(&json)), json);
+        let mut change = Change::new();
+        let last = document.nth(COUNT - 1).unwrap().at();
+        for (n, node) in document.nodes().enumerate() {
+            match n % 4 {
+                0 => change.remove(node.at()),
+                1 => change.rename(node.at(), &format!("https://e.org/{n}")),
+                2 => change.set(node.at(), "comment", "\"x\""),
+                _ => change.insert(last, "to", "\"urn:5\""),
+            };
+        }
+        let mut undo = document.apply(change).unwrap();
+        assert_eq!(document.len(), nodes.len() - nodes.len().div_ceil(4));
+        read(&source(&document));
+        document.find("x");
+        document
+            .nodes()
+            .for_each(|node| node.referrers().for_each(drop));
+        document.revert(&mut undo).unwrap();
+        assert_eq!(source(&document), json);
     }
+}
+
+/// Of a long array, an insert copies nothing.
+#[test]
+fn many_changes_one_by_one_take_linear_time() {
+    let ids: Vec<_> = (0..100_000).map(|n| format!("\"urn:{n}\"")).collect();
+    let mut document = graph(&[format!(
+        r#"{{"type":"Relationship","to":[{}]}}"#,
+        ids.join(",")
+    )]);
+    let node = document.nth(0).unwrap().at();
+    let mut history = Vec::new();
+    for n in 0..20_000 {
+        let mut change = Change::new();
+        change.insert(node, "to", &format!("\"urn:x{n}\""));
+        history.push(document.apply(change).unwrap());
+    }
+    assert_eq!(document.node(node).unwrap().links().count(), 120_000);
+    for undo in history.iter_mut().rev() {
+        document.revert(undo).unwrap();
+    }
+    assert_eq!(document.node(node).unwrap().links().count(), 100_000);
 }
 
 #[test]
