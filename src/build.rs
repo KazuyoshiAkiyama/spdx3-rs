@@ -284,38 +284,40 @@ impl Cells {
             return Ok(0);
         }
         let from = std::mem::take(&mut self.cells);
-        let mut dropped = 0;
-        // The open objects and arrays: the place of each in `cells`, and the places in `from` of the values to come, the next one last.
-        let mut open = vec![(None, vec![0])];
-        while let Some((start, values)) = open.last_mut() {
-            let Some(at) = values.pop() else {
-                if let Some(start) = *start {
-                    self.cells[start + 1] = (self.cells.len() - start) as u32;
-                }
-                open.pop();
-                continue;
-            };
-            let mut word = from[at];
-            if !is_container(word) {
-                self.cells.push(word);
-                continue;
-            }
-            let end = after(&from, at);
-            let next = |&at: &usize| Some(after(&from, at)).filter(|&at| at < end);
-            let mut values: Vec<_> =
-                std::iter::successors(Some(at + 2).filter(|&at| at < end), next).collect();
-            if kind(word) == OBJECT && keys.repeats(payload(word)) {
-                let shape = keys.of_shape(payload(word)).as_chunks::<4>().0.to_vec();
-                let order = key_order(&shape, JsonForm::Source);
-                dropped += (shape.len() - order.len()) as u64;
-                values = order.iter().map(|&at| values[at]).collect();
-                let shape: Vec<_> = order.iter().map(|&at| shape[at]).collect();
-                word = cell(OBJECT, keys.shape(shape.as_flattened())?);
-            }
-            values.reverse();
-            open.push((Some(self.cells.len()), values));
-            self.cells.extend([word, 0]);
+        self.copy_without_repeats(&from, 0, keys)
+    }
+
+    fn copy_without_repeats(
+        &mut self,
+        from: &[u32],
+        at: usize,
+        keys: &mut Keys,
+    ) -> Result<u64, Limit> {
+        let mut word = from[at];
+        if !is_container(word) {
+            self.cells.push(word);
+            return Ok(0);
         }
+        let (mut values, mut next) = (Vec::new(), at + 2);
+        while next < after(from, at) {
+            values.push(next);
+            next = after(from, next);
+        }
+        let mut dropped = 0;
+        if kind(word) == OBJECT && keys.repeats(payload(word)) {
+            let shape = keys.of_shape(payload(word)).as_chunks::<4>().0.to_vec();
+            let order = key_order(&shape, JsonForm::Source);
+            dropped = (shape.len() - order.len()) as u64;
+            values = order.iter().map(|&at| values[at]).collect();
+            let shape: Vec<_> = order.iter().map(|&at| shape[at]).collect();
+            word = cell(OBJECT, keys.shape(shape.as_flattened())?);
+        }
+        let start = self.cells.len();
+        self.cells.extend([word, 0]);
+        for at in values {
+            dropped += self.copy_without_repeats(from, at, keys)?;
+        }
+        self.cells[start + 1] = (self.cells.len() - start) as u32;
         Ok(dropped)
     }
 }

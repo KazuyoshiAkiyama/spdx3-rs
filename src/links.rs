@@ -83,7 +83,8 @@ impl Index {
         let mut link_keys = Vec::new();
         let mut plan = |top: Spot, column: &dyn Fn(Spot) -> u32| {
             let mut references = Vec::new();
-            document.each_reference(top, document.children(top), &mut |link, id| {
+            let is_relationship = document.is_relationship(top);
+            document.each_reference(document.children(top), is_relationship, &mut |link, id| {
                 let place = &mut place_of[link as usize];
                 if *place == NONE {
                     *place = link_keys.len() as u32;
@@ -168,38 +169,40 @@ impl Document {
         self.index.get_or_init(|| Index::new(self).into())
     }
 
-    /// Visits the references in members of the object of a node, with the code of the link key and the place of the id.
-    fn each_reference(&self, top: Spot, members: Children<'_>, visit: &mut impl FnMut(u32, Spot)) {
-        let is_relationship = self.is_relationship(top);
-        // The open objects and arrays, each with the link key of its items.
-        let mut open = vec![(members, NONE)];
-        while let Some((children, link)) = open.last_mut() {
-            let Some((key, value)) = children.next() else {
-                open.pop();
-                continue;
+    /// Visits the references in members of an object, with the code of the link key and the place of the id. Only the object of a node can be a relationship.
+    fn each_reference(
+        &self,
+        members: Children<'_>,
+        is_relationship: bool,
+        visit: &mut impl FnMut(u32, Spot),
+    ) {
+        for (key, value) in members {
+            let link = match self.keys.bytes(key) {
+                b"from" if is_relationship => FROM,
+                b"to" if is_relationship => TO,
+                _ if self.keys.role(key) == Role::Reference => key + 2,
+                _ => NONE,
             };
-            let mut link = *link;
-            if key != NONE {
-                link = match self.keys.bytes(key) {
-                    b"from" if is_relationship && open.len() == 1 => FROM,
-                    b"to" if is_relationship && open.len() == 1 => TO,
-                    _ if self.keys.role(key) == Role::Reference => key + 2,
-                    _ => NONE,
-                };
-            }
-            match kind(self.pattern[value.slot as usize]) {
-                ID if link != NONE => visit(link, value),
-                OBJECT => {
-                    if link != NONE
-                        && let Some(id) = self.id_of(value)
-                    {
-                        visit(link, id);
-                    }
-                    open.push((self.children(value), NONE));
+            self.references_in(value, link, visit);
+        }
+    }
+
+    /// Visits the references in a value whose own link key has the code `link`, or NONE.
+    fn references_in(&self, value: Spot, link: u32, visit: &mut impl FnMut(u32, Spot)) {
+        match kind(self.pattern[value.slot as usize]) {
+            ID if link != NONE => visit(link, value),
+            OBJECT => {
+                if link != NONE
+                    && let Some(id) = self.id_of(value)
+                {
+                    visit(link, id);
                 }
-                ARRAY | GROWN => open.push((self.children(value), link)),
-                _ => {}
+                self.each_reference(self.children(value), false, visit);
             }
+            ARRAY | GROWN => self
+                .children(value)
+                .for_each(|(_, item)| self.references_in(item, link, visit)),
+            _ => {}
         }
     }
 
@@ -217,7 +220,8 @@ impl Document {
         if let Some(key) = only {
             members = members.only(key.0);
         }
-        self.each_reference(from.top(), members, &mut |link, id| {
+        let is_relationship = self.is_relationship(from.top());
+        self.each_reference(members, is_relationship, &mut |link, id| {
             found.push((link, payload(self.word(id)) as u32));
         });
         found.into_iter().map(move |(link, id)| Link {

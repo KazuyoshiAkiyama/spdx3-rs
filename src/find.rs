@@ -286,21 +286,14 @@ impl Document {
                 self.column_hits(places.start, members, bits, summary, &mut found);
             }
         }
-        self.set_edited(&mut found, |top| {
-            let mut open = vec![self.children(top)];
-            while let Some(children) = open.last_mut() {
-                let Some((_, value)) = children.next() else {
-                    open.pop();
-                    continue;
-                };
-                if hits.has(self.word(value)) {
-                    return true;
-                }
-                open.push(self.children(value));
-            }
-            false
-        });
+        self.set_edited(&mut found, |top| self.holds(top, hits));
         found.list()
+    }
+
+    /// Whether a value inside of an object or array is a hit.
+    fn holds(&self, at: Spot, hits: &Hits) -> bool {
+        self.children(at)
+            .any(|(_, value)| hits.has(self.word(value)) || self.holds(value, hits))
     }
 
     /// `members` are the places of the nodes in `Places::members`, and their values start at `from`.

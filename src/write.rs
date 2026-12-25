@@ -47,7 +47,7 @@ pub struct WriteOptions {
 impl WriteOptions {
     /// Sets the number of spaces for each level. With 0 there is no white space.
     ///
-    /// Deep nesting can make the text thousands of times as long, so do not indent what a stranger sent.
+    /// Each space can make a deeply nested text about 30 times as long, so do not indent what a stranger sent.
     pub fn indent(mut self, spaces: u8) -> WriteOptions {
         self.indent = spaces;
         self
@@ -150,7 +150,7 @@ impl Template {
     fn new(document: &Document, group: usize, options: &WriteOptions, depth: usize) -> Template {
         let top = document.base.groups[group];
         let (mut bytes, mut leaves) = (Vec::new(), Vec::new());
-        document.walk(top, options, depth, &mut bytes, |bytes, leaf| {
+        document.walk(top, options, depth, &mut bytes, &mut |bytes, leaf| {
             if document.is_equal_in_group(leaf) {
                 document.write_leaf(leaf, options.form, bytes);
             } else {
@@ -235,7 +235,7 @@ impl Document {
         let key = root.keys.find("@graph");
         let graph = key.and_then(|key| root.member(top, key));
         let mut inside = out.len();
-        root.walk(top, options, 0, out, |out, leaf| {
+        root.walk(top, options, 0, out, &mut |out, leaf| {
             root.write_leaf(leaf, options.form, out);
             if graph.is_some_and(|graph| graph.slot == leaf.slot) {
                 inside = out.len() - 1;
@@ -252,7 +252,7 @@ impl Document {
         depth: usize,
         out: &mut Vec<u8>,
     ) {
-        self.walk(value, options, depth, out, |out, leaf| {
+        self.walk(value, options, depth, out, &mut |out, leaf| {
             self.write_leaf(leaf, options.form, out);
         });
     }
@@ -297,53 +297,33 @@ impl Document {
     /// Appends the JSON of a value, and calls `leaf` for each part that `write_leaf` writes.
     fn walk(
         &self,
-        mut value: Spot,
+        value: Spot,
         options: &WriteOptions,
         depth: usize,
         out: &mut Vec<u8>,
-        mut leaf: impl FnMut(&mut Vec<u8>, Spot),
+        leaf: &mut impl FnMut(&mut Vec<u8>, Spot),
     ) {
-        // The values to come in each open object or array, and its closing bracket.
-        let mut open: Vec<(Children<'_>, u8)> = Vec::new();
-        loop {
-            let word = self.pattern[value.slot as usize];
-            let children = self.children(value);
-            let is_empty = children.len() == 0;
-            match kind(word) {
-                NULL => out.extend_from_slice(b"null"),
-                OBJECT if is_empty => out.extend_from_slice(b"{}"),
-                OBJECT => {
-                    out.push(b'{');
-                    let sorts =
-                        options.form == JsonForm::JavaScript && self.keys.has_index(payload(word));
-                    let children = if sorts { children.sorted() } else { children };
-                    open.push((children, b'}'));
-                }
-                ARRAY | GROWN if !is_empty => {
-                    out.push(b'[');
-                    open.push((children, b']'));
-                }
-                _ => leaf(out, value),
-            }
-            let mut is_first = matches!(kind(word), OBJECT | ARRAY | GROWN) && !is_empty;
-            let key;
-            (key, value) = loop {
-                let Some((children, close)) = open.last_mut() else {
-                    return;
-                };
-                if let Some(child) = children.next() {
-                    break child;
-                }
-                let close = *close;
-                open.pop();
-                new_line(out, options.indent, depth + open.len());
-                out.push(close);
-                is_first = false;
-            };
-            if !is_first {
+        let word = self.pattern[value.slot as usize];
+        let mut children = self.children(value);
+        let [open, close] = match kind(word) {
+            NULL => return out.extend_from_slice(b"null"),
+            OBJECT if children.len() == 0 => return out.extend_from_slice(b"{}"),
+            OBJECT => *b"{}",
+            ARRAY | GROWN if children.len() > 0 => *b"[]",
+            _ => return leaf(out, value),
+        };
+        if options.form == JsonForm::JavaScript
+            && kind(word) == OBJECT
+            && self.keys.has_index(payload(word))
+        {
+            children = children.sorted();
+        }
+        out.push(open);
+        for (place, (key, child)) in children.enumerate() {
+            if place > 0 {
                 out.push(b',');
             }
-            new_line(out, options.indent, depth + open.len());
+            new_line(out, options.indent, depth + 1);
             if key != NONE {
                 write_string(out, self.keys.bytes(key), b"");
                 out.push(b':');
@@ -351,7 +331,10 @@ impl Document {
                     out.push(b' ');
                 }
             }
+            self.walk(child, options, depth + 1, out, leaf);
         }
+        new_line(out, options.indent, depth);
+        out.push(close);
     }
 }
 

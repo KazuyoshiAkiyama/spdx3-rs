@@ -40,9 +40,9 @@ pub fn write_javascript(out: &mut Vec<u8>, text: &str) {
     if value < 0.0 {
         out.push(b'-');
     }
-    let zeros = |count: i128| "0".repeat(count as usize);
+    let zeros = |count: i64| "0".repeat(count as usize);
     // The value is 0.DIGITS times ten to the power of `point`.
-    let point = last + digits.len() as i128;
+    let point = last + digits.len() as i64;
     let written = match point {
         1..=21 if last >= 0 => digits + &zeros(last),
         1..=21 => {
@@ -79,8 +79,8 @@ fn split_exponent(text: &str) -> (&str, &str) {
 }
 
 /// The digits of the absolute value without the zeros at both ends, and the power of ten of the last digit.
-/// None for an exponent past 64 bits, which no finite `f64` other than 0 has.
-fn decimal(text: &str) -> Option<(String, i128)> {
+/// None for an exponent past 32 bits, which no finite `f64` other than 0 has.
+fn decimal(text: &str) -> Option<(String, i64)> {
     let (mantissa, exponent) = split_exponent(text.trim_start_matches('-'));
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let digits = [whole, fraction].concat();
@@ -89,8 +89,8 @@ fn decimal(text: &str) -> Option<(String, i128)> {
     if significant.is_empty() {
         return Some((String::new(), 0));
     }
-    let last = i128::from(exponent.parse::<i64>().ok()?) - fraction.len() as i128
-        + (digits.len() - significant.len()) as i128;
+    let last = i64::from(exponent.parse::<i32>().ok()?) - fraction.len() as i64
+        + (digits.len() - significant.len()) as i64;
     Some((significant.to_string(), last))
 }
 
@@ -115,7 +115,7 @@ mod tests {
 
     #[test]
     fn a_number_is_exact_if_an_f64_gives_its_value_back() {
-        let zeros = "0".repeat(400);
+        let zeros = "0".repeat(50);
         for text in [
             "1.0",
             "-0",
@@ -128,8 +128,8 @@ mod tests {
             "100000000000000000000000",
             "12.50e1",
             "0e99999999999999999999999",
-            &format!("0.{zeros}15e402"),
-            &format!("1{zeros}e-400"),
+            &format!("0.{zeros}15e52"),
+            &format!("1{zeros}e-50"),
         ] {
             assert!(is_exact(text), "{text}");
         }
