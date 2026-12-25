@@ -60,6 +60,9 @@ impl WriteOptions {
     }
 }
 
+/// About the most bytes of templates that are kept at a time. Together they can be as long as the output.
+const TEMPLATE_BYTES: usize = 4 << 20;
+
 /// Where the writing of a document stands.
 struct Progress {
     options: WriteOptions,
@@ -69,6 +72,8 @@ struct Progress {
     behind: Vec<u8>,
     /// The place of a pattern -> its template.
     templates: BTreeMap<u32, Template>,
+    /// The bytes that `templates` holds.
+    template_bytes: usize,
 }
 
 impl Progress {
@@ -78,6 +83,7 @@ impl Progress {
             position: 0,
             behind: Vec::new(),
             templates: BTreeMap::new(),
+            template_bytes: 0,
         }
     }
 
@@ -101,11 +107,17 @@ impl Progress {
             }
             let top = node.top();
             if top.rows > 1 {
+                if self.template_bytes > TEMPLATE_BYTES {
+                    self.templates.clear();
+                    self.template_bytes = 0;
+                }
                 let template = self.templates.entry(top.slot);
                 template
                     .or_insert_with(|| {
                         let group = document.base.places.group(node.at().0 as usize);
-                        Template::new(document, group, options, depth)
+                        let template = Template::new(document, group, options, depth);
+                        self.template_bytes += template.size();
+                        template
                     })
                     .fill(document, top, options.form, out);
             } else {
@@ -146,6 +158,10 @@ impl Template {
             }
         });
         Template { bytes, leaves }
+    }
+
+    fn size(&self) -> usize {
+        self.bytes.len() + size_of_val(&*self.leaves)
     }
 
     /// Appends the JSON of a node of the group.
@@ -433,6 +449,25 @@ mod tests {
     use crate::cases::{cases, fixtures};
     use crate::model::parse;
     use crate::read::ReadError;
+
+    /// Each of 20 structures comes twice, and takes 1 MB as text.
+    #[test]
+    fn the_templates_do_not_grow_with_the_output() {
+        let deep = |n| format!(r#"{{"k{n}":{}{n}{}}}"#, "[".repeat(100), "]".repeat(100));
+        let nodes: Vec<_> = (0..40).map(|n| deep(n % 20)).collect();
+        let json = format!(r#"{{"@graph":[{}]}}"#, nodes.join(","));
+        let document = Document::from_slice(json.as_bytes()).unwrap();
+        let options = WriteOptions::default().indent(100);
+        let mut progress = Progress::new(&options);
+        let mut out = Vec::new();
+        while progress.next(&document, &mut out, 1) {
+            let held: usize = progress.templates.values().map(Template::size).sum();
+            assert!(held < TEMPLATE_BYTES + (2 << 20), "{held}");
+        }
+        assert!(out.len() > 5 * TEMPLATE_BYTES);
+        let expected = rewrite(json.as_bytes(), JsonForm::Source, 100).unwrap();
+        assert!(out == expected.as_bytes());
+    }
 
     fn rewrite(input: &[u8], form: JsonForm, indent: u8) -> Result<String, ReadError> {
         Ok(parse(input)?.json(form, indent))
