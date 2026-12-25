@@ -1213,24 +1213,44 @@ fn deep_values_take_no_stack_and_linear_time() {
     assert_eq!(depth, 990);
     assert_eq!(source(&read(&source(&document))), source(&document));
     assert!(document.find("X").nodes(&document).unwrap().count() == 1);
-    // A needle that nearly fits everywhere, and one that lies over the ends of all strings.
+    // A needle that is longer than all strings, and one that lies over their ends.
     let texts: Vec<_> = (0..200_000)
-        .map(|n| format!("\"{}\"", ["a", "aa", "aaa"][n % 3]))
+        .map(|n| format!("\"{}\"", ["a", "É", "aaa"][n % 3]))
         .collect();
-    let nodes = [format!(
+    let document = graph(&[format!(
         r#"{{"x":[{}],"y":"{}"}}"#,
         texts.join(","),
-        "a".repeat(4 << 20)
-    )];
-    let document = graph(&nodes);
-    let needle = ["a".repeat(16 << 10), "b".into(), "a".repeat(16 << 10)].concat();
-    assert_eq!(document.find(&needle).nodes(&document).unwrap().count(), 0);
-    assert_eq!(
-        document
-            .find(&needle[..16 << 10])
+        "a".repeat(4_000)
+    )]);
+    for (needle, count) in [
+        ("a".repeat(100_000), 0),
+        ("a".repeat(4_000), 1),
+        ("a".repeat(4_001), 0),
+    ] {
+        assert_eq!(
+            document.find(&needle).nodes(&document).unwrap().count(),
+            count
+        );
+    }
+}
+
+/// The lower case is that of the whole value and of the whole text, as in JavaScript.
+#[test]
+fn a_sigma_at_the_end_of_a_word_is_another_letter() {
+    let document = graph(&[r#"{"a":"ΟΔΟΣ"}"#, r#"{"a":"ΟΣΑ"}"#, r#"{"a":"οσ"}"#]);
+    for (text, expected) in [
+        ("Σ", vec![1, 2]),
+        ("ΟΣ", vec![0]),
+        ("ς", vec![0]),
+        ("ΟΣΑ", vec![1]),
+        ("ος", vec![0]),
+    ] {
+        let hits = document.find(text);
+        let found: Vec<u32> = hits
             .nodes(&document)
             .unwrap()
-            .count(),
-        1
-    );
+            .map(|node| node.at().into())
+            .collect();
+        assert_eq!(found, expected, "{text}");
+    }
 }

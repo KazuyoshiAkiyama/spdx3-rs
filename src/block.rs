@@ -56,14 +56,8 @@ pub fn escape_stop(bytes: &[u8], from: usize) -> usize {
     })
 }
 
-/// Longer needles are found by `find_long`, because `find_text` may compare the whole needle at each place.
-pub const LONG_NEEDLE: usize = 64;
-
 /// The first place from `from` on that holds `needle`, with ASCII letters equal in both cases. `needle` is not empty.
 pub fn find_text(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
-    if needle.len() > LONG_NEEDLE {
-        return find_long(bytes, from, needle);
-    }
     let last = needle.len() - 1;
     let same = |block: Block, byte: u8| {
         block
@@ -94,29 +88,6 @@ pub fn find_text(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
         .windows(needle.len())
         .position(|text| text.eq_ignore_ascii_case(needle))?;
     Some(at + found)
-}
-
-/// The algorithm of Knuth, Morris and Pratt: its time does not depend on how often the needle almost fits.
-fn find_long(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
-    // For each length of a matched start: the length of the next shorter start that also ends there.
-    let mut shorter = vec![0; needle.len()];
-    let step = |shorter: &[usize], mut matched: usize, byte: u8| {
-        while matched > 0 && !needle[matched].eq_ignore_ascii_case(&byte) {
-            matched = shorter[matched - 1];
-        }
-        matched + usize::from(needle[matched].eq_ignore_ascii_case(&byte))
-    };
-    for at in 1..needle.len() {
-        shorter[at] = step(&shorter, shorter[at - 1], needle[at]);
-    }
-    let mut matched = 0;
-    for (at, &byte) in bytes.iter().enumerate().skip(from) {
-        matched = step(&shorter, matched, byte);
-        if matched == needle.len() {
-            return Some(at + 1 - matched);
-        }
-    }
-    None
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -317,14 +288,5 @@ mod tests {
         assert_eq!(find_text(b"@[`{", 0, b"`"), Some(2));
         assert_eq!(find_text(b"abc", 3, b"a"), None);
         assert_eq!(find_text(b"", 0, b"a"), None);
-    }
-
-    /// Comparing 16 kB at each of 4 million places would take minutes.
-    #[test]
-    fn a_long_needle_that_almost_fits_takes_no_longer() {
-        let bytes = vec![b'a'; 4 << 20];
-        let mut needle = vec![b'a'; 32 << 10];
-        needle[16 << 10] = b'b';
-        assert_eq!(find_text(&bytes, 0, &needle), None);
     }
 }

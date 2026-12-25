@@ -7,7 +7,7 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::block::{LONG_NEEDLE, find_text};
+use crate::block::find_text;
 use crate::change::Revision;
 use crate::column::Bits;
 use crate::store::*;
@@ -133,7 +133,7 @@ fn each_wide(strings: &Strings, mut visit: impl FnMut(usize)) {
     }
 }
 
-/// The lower case of Rust. Halves of characters stay as they are.
+/// The lower case, a final sigma as in JavaScript. Halves of characters stay as they are.
 fn lower(text: &[u8]) -> Vec<u8> {
     let mut lower = Vec::with_capacity(text.len());
     for chunk in text.utf8_chunks() {
@@ -145,18 +145,9 @@ fn lower(text: &[u8]) -> Vec<u8> {
 
 /// Calls `hit` for each string that holds the needle, with ASCII letters equal in both cases.
 fn scan(strings: &Strings, needle: &[u8], mut hit: impl FnMut(usize)) {
-    if needle.len() > LONG_NEEDLE {
-        for at in 0..strings.count {
-            let text = strings.starts.range(at);
-            if text.len() >= needle.len() && find_text(&strings.bytes[text], 0, needle).is_some() {
-                hit(at);
-            }
-        }
-        return;
-    }
     let (bytes, starts) = (&strings.bytes, &strings.starts);
     let (mut from, mut string) = (0, 0);
-    // In parts, because a browser puts its faster code of a function in place only at the next call.
+    // In parts, because V8 puts its faster code of a function in place only at the next call.
     while from + needle.len() <= bytes.len() {
         let end = bytes.len().min(from + (1 << 16) + needle.len());
         let Some(found) = find_text(&bytes[..end], from, needle) else {
@@ -175,7 +166,12 @@ fn scan(strings: &Strings, needle: &[u8], mut hit: impl FnMut(usize)) {
 impl Document {
     /// Finds the strings, numbers, `true` and `false` that hold a text, in any case, and the nodes with such a value.
     ///
-    /// Names of properties are not searched. The lower case is the one of Rust for all of Unicode, and an empty text is in every value.
+    /// Names of properties are not searched, and an empty text is in every value.
+    ///
+    /// The text and the values are compared in lower case, as `value.toLowerCase().includes(text.toLowerCase())` of JavaScript does.
+    /// So a `Σ` that ends a word becomes `ς`: `ΟΣ` is found in `ΟΔΟΣ`, but not in `ΟΣΑ`. Only characters that one of both does not know yet can differ.
+    ///
+    /// The time can grow with the product of both lengths if a long text almost fits at many places, as among many equal letters.
     pub fn find(&self, text: &str) -> Hits {
         let needle = lower(text.as_bytes());
         let base = &self.base;
