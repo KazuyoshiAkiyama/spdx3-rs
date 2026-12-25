@@ -26,8 +26,10 @@ const bits = new DataView(new ArrayBuffer(8));
 const NUMBERS = [
   () => String(below(100000)),
   () => pick(['0', '-0', '0.0', '1.0', '-1.50', '1e21', '1e20', '999999999999999999999', '123456789012345678901', '1e-6', '1e-7', '0.000001', '0.0000001', '1.5e-7']),
-  () => pick(['1e400', '-1e400', '1e-400', '5e-324', '3e-324', '2e-324', '1.7976931348623157e308', '1.7976931348623159e308', '9007199254740993', '0.1000000000000000055', '1E+2', '1e0005']),
+  () => pick(['1e400', '-1e400', '1e-400', '5e-324', '3e-324', '2e-324', '1.7976931348623157e308', '1.7976931348623159e308', '9007199254740993', '0.1000000000000000055', '28526167841016.812', '8.209073602596753e-289', '1E+2', '1e0005']),
   () => `${pick(['', '-'])}${1 + below(9)}${digits(30)}${pick(['', `.${digits(30)}5`])}${pick(['', `e${pick(['', '+', '-'])}${below(330)}`])}`,
+  // Two shortest texts are equally near.
+  () => `${2 ** 50 + below(2 ** 31) * 2 ** 19}.${pick(['25', '75'])}`,
   () => `${pick(['', '-'])}0.${'0'.repeat(below(12))}${digits(20)}1`,
   () => {
     bits.setUint32(0, below(2 ** 31 - 1) * 2 + below(2));
@@ -52,10 +54,10 @@ function value(depth) {
 
 const ODD = ['"', '\\', '{', '}', '[', ']', ',', ':', '0', '1', '-', '.', 'e', ' ', '\t', 'n', '\u00a0', '\\u12'];
 
-/** One character left out, or one put in. */
+/** Leaves out, puts in or replaces one UTF-16 unit, or changes nothing. Half of a surrogate pair becomes U+FFFD, as in the file. */
 function damaged(text) {
   const at = below(text.length);
-  return text.slice(0, at) + pick(['', pick(ODD)]) + text.slice(at + below(2));
+  return (text.slice(0, at) + pick(['', pick(ODD)]) + text.slice(at + below(2))).toWellFormed();
 }
 
 function record(input) {

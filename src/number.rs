@@ -23,7 +23,7 @@ pub fn is_exact(text: &str) -> bool {
         return true;
     }
     let value = to_f64(text);
-    value.is_finite() && decimal(text) == decimal(&format!("{value:e}"))
+    value.is_finite() && decimal(text) == decimal(&shortest(value))
 }
 
 /// Writes the number as `JSON.stringify(JSON.parse(text))` of JavaScript.
@@ -32,7 +32,7 @@ pub fn write_javascript(out: &mut Vec<u8>, text: &str) {
     if value.is_infinite() {
         return out.extend_from_slice(b"null");
     }
-    let text = format!("{:e}", value.abs());
+    let text = shortest(value.abs());
     let (digits, last) = decimal(&text).unwrap_or_default();
     if digits.is_empty() {
         return out.push(b'0');
@@ -62,6 +62,16 @@ pub fn write_javascript(out: &mut Vec<u8>, text: &str) {
 fn to_f64(text: &str) -> f64 {
     text.parse()
         .expect("each number of the JSON grammar is one of Rust")
+}
+
+/// The shortest text that gives `value` back. Of two equally near ones JavaScript takes the even one, and `{:e}` the upper one.
+fn shortest(value: f64) -> String {
+    let text = format!("{value:e}");
+    let (mantissa, _) = split_exponent(&text);
+    let digits = mantissa.bytes().filter(u8::is_ascii_digit).count();
+    // With a number of digits, Rust rounds to the even one, but next to a power of 2 that text can be another number.
+    let even = format!("{value:.*e}", digits - 1);
+    if to_f64(&even) == value { even } else { text }
 }
 
 fn split_exponent(text: &str) -> (&str, &str) {
@@ -114,6 +124,7 @@ mod tests {
             "9007199254740992",
             "1.7976931348623157e308",
             "5e-324",
+            "28526167841016.812",
             "100000000000000000000000",
             "12.50e1",
             "0e99999999999999999999999",
