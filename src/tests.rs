@@ -205,6 +205,17 @@ fn links(node: &Tree) -> Vec<(String, String)> {
     found
 }
 
+fn values(tree: &Tree, found: &mut Vec<String>) {
+    match tree {
+        Tree::Object(members) => members.iter().for_each(|(_, value)| values(value, found)),
+        Tree::Array(items) => items.iter().for_each(|item| values(item, found)),
+        Tree::Text(text) => found.push(String::from_utf8_lossy(text).to_lowercase()),
+        Tree::Number(text) => found.push(text.to_lowercase()),
+        Tree::Bool(value) => found.push(value.to_string()),
+        Tree::Null => {}
+    }
+}
+
 fn shown(text: Text<'_>) -> String {
     match text.to_str() {
         Some(text) => text.into_owned(),
@@ -329,6 +340,56 @@ fn check(document: &Document, nodes: &[Tree]) {
         let found: Vec<_> = document.of_class(class).map(|node| node.at()).collect();
         let nodes = document.nodes().filter(|node| node.is(class));
         assert_eq!(found, nodes.map(|node| node.at()).collect::<Vec<_>>());
+    }
+    let values: Vec<_> = nodes
+        .iter()
+        .map(|tree| {
+            let mut found = Vec::new();
+            values(tree, &mut found);
+            found
+        })
+        .collect();
+    for needle in [
+        "",
+        "a",
+        "E",
+        "/3",
+        "org/A/1",
+        "a#1",
+        "É/",
+        "b\0C",
+        "\0",
+        "tRue",
+        "1.0",
+        "Straße",
+        "οδος",
+        "σ",
+        "i\u{307}",
+        "k",
+        "https://spdx.org/",
+        "zzz",
+    ] {
+        let lower = needle.to_lowercase();
+        let hits = document.find(needle);
+        let found: Vec<_> = hits
+            .nodes(document)
+            .unwrap()
+            .map(|node| node.at())
+            .collect();
+        let is_hit = |values: &Vec<String>| {
+            needle.is_empty() || values.iter().any(|text| text.contains(&lower))
+        };
+        let expected = values
+            .iter()
+            .zip(&numbers)
+            .filter(|(values, _)| is_hit(values));
+        let expected: Vec<_> = expected.map(|(_, &at)| at).collect();
+        assert_eq!(found, expected, "{needle:?} in {}", source(document));
+        for id in document.nodes().filter_map(|node| node.id()) {
+            let expected = id.to_string().to_lowercase().contains(&lower);
+            assert_eq!(hits.contains(document, id.id()).unwrap(), expected);
+            assert_eq!(document.text(id.id()).unwrap(), id);
+        }
     }
 }
 
@@ -557,6 +618,7 @@ fn chains_and_trees_of_many_nodes_take_linear_time() {
             .map(|node| node.referrers().count())
             .sum::<usize>();
         assert!(links >= COUNT && known <= links);
+        assert!(document.find("URN:0").nodes(&document).unwrap().count() > 0);
         let json = source(&document);
 
         assert_eq!(source(&read(&json)), json);
@@ -589,4 +651,25 @@ fn deep_values_take_no_stack_and_linear_time() {
     }
     assert_eq!(depth, 990);
     assert_eq!(source(&read(&source(&document))), source(&document));
+    assert!(document.find("X").nodes(&document).unwrap().count() == 1);
+    // A needle that nearly fits everywhere, and one that lies over the ends of all strings.
+    let texts: Vec<_> = (0..200_000)
+        .map(|n| format!("\"{}\"", ["a", "aa", "aaa"][n % 3]))
+        .collect();
+    let nodes = [format!(
+        r#"{{"x":[{}],"y":"{}"}}"#,
+        texts.join(","),
+        "a".repeat(4 << 20)
+    )];
+    let document = graph(&nodes);
+    let needle = ["a".repeat(16 << 10), "b".into(), "a".repeat(16 << 10)].concat();
+    assert_eq!(document.find(&needle).nodes(&document).unwrap().count(), 0);
+    assert_eq!(
+        document
+            .find(&needle[..16 << 10])
+            .nodes(&document)
+            .unwrap()
+            .count(),
+        1
+    );
 }

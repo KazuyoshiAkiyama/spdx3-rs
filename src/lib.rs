@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Kazuyoshi Akiyama
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Reads and writes SPDX 3 documents in JSON-LD.
+//! Reads, searches and writes SPDX 3 documents in JSON-LD.
 //!
-//! [`Document::read`] takes the JSON. [`Document::get`] and [`Document::of_class`] give nodes, which are the objects of `@graph`,
+//! [`Document::read`] takes the JSON. [`Document::get`], [`Document::of_class`] and [`Document::find`] give nodes, which are the objects of `@graph`,
 //! and [`Node::links`] and [`Node::referrers`] lead from one node to others. [`Document::write_json`] writes the JSON again.
 //!
 //! ```
@@ -38,7 +38,9 @@
 
 mod block;
 mod build;
+mod change;
 mod column;
+mod find;
 mod intern;
 mod links;
 mod number;
@@ -51,6 +53,8 @@ mod value;
 mod write;
 
 pub use build::Reader;
+pub use change::Revision;
+pub use find::{Hits, WrongRevision};
 pub use links::{Link, LinkKey, Target};
 pub use read::{Limit, ReadError};
 pub use store::{Document, ReadReport};

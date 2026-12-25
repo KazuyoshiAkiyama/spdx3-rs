@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::build::{Keys, Role};
+use crate::change::Revision;
 use crate::column::Column;
+use crate::find::Lowered;
 use crate::links::Index;
 use crate::read::Event;
 use crate::schema;
@@ -279,10 +281,12 @@ pub struct Document {
     pub(crate) root: Option<Arc<Root>>,
     pub(crate) report: ReadReport,
     pub(crate) identity: Identity,
+    pub(crate) revision: Revision,
     pub(crate) seed: u64,
     pub(crate) index: OnceLock<Arc<Index>>,
     /// The code of each id + 1 at the first free place from its hash on, or 0. At most half full.
     pub(crate) id_table: OnceLock<Vec<u32>>,
+    pub(crate) lowered: OnceLock<Arc<Lowered>>,
 }
 
 /// `last` behind the items of the array at `before`. A value that is no array counts as an array with one item.
@@ -328,9 +332,11 @@ impl Document {
             root: None,
             report: ReadReport::default(),
             identity: Identity(unique()),
+            revision: Revision::next(),
             seed,
             index: OnceLock::new(),
             id_table: OnceLock::new(),
+            lowered: OnceLock::new(),
         }
     }
 
