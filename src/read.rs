@@ -158,12 +158,6 @@ pub struct Counts {
     pub inexact_numbers: u64,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Container {
-    Object,
-    Array,
-}
-
 /// What the grammar allows next.
 #[derive(Clone, Copy)]
 enum Next {
@@ -216,7 +210,8 @@ pub struct Parser {
     next: Next,
     /// The levels around the text.
     depth: usize,
-    open: Vec<Container>,
+    /// The closing bracket of each open object and array.
+    open: Vec<u8>,
     /// The start of a token that the last piece cut.
     pending: Vec<u8>,
     token: Token,
@@ -298,33 +293,30 @@ impl Parser {
                         let limit = Limit::Depth;
                         return Err(ReadError::TooLarge { limit, offset });
                     }
-                    let (container, next, event) = if byte == b'{' {
-                        (Container::Object, Next::KeyOrEnd, Event::StartObject)
+                    let (close, next, event) = if byte == b'{' {
+                        (b'}', Next::KeyOrEnd, Event::StartObject)
                     } else {
-                        (Container::Array, Next::ValueOrEnd, Event::StartArray)
+                        (b']', Next::ValueOrEnd, Event::StartArray)
                     };
-                    self.open.push(container);
+                    self.open.push(close);
                     self.next = next;
                     to.event(event, offset)?;
                 }
-                (Next::KeyOrEnd | Next::CommaOrEnd, b'}')
-                    if self.open.last() == Some(&Container::Object) =>
+                (Next::KeyOrEnd | Next::ValueOrEnd | Next::CommaOrEnd, _)
+                    if self.open.last() == Some(&byte) =>
                 {
                     self.open.pop();
                     self.next = self.after_value();
-                    to.event(Event::EndObject, offset)?;
-                }
-                (Next::ValueOrEnd | Next::CommaOrEnd, b']')
-                    if self.open.last() == Some(&Container::Array) =>
-                {
-                    self.open.pop();
-                    self.next = self.after_value();
-                    to.event(Event::EndArray, offset)?;
+                    let event = match byte {
+                        b'}' => Event::EndObject,
+                        _ => Event::EndArray,
+                    };
+                    to.event(event, offset)?;
                 }
                 (Next::Colon, b':') => self.next = Next::Value,
                 (Next::CommaOrEnd, b',') => {
                     self.next = match self.open.last() {
-                        Some(Container::Object) => Next::Key,
+                        Some(b'}') => Next::Key,
                         _ => Next::Value,
                     }
                 }

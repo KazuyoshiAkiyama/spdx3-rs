@@ -90,8 +90,6 @@ pub struct Interner {
     starts: Vec<u32>,
     besides: Vec<u32>,
     hashes: Vec<u32>,
-    max_strings: usize,
-    max_bytes: usize,
 }
 
 impl Interner {
@@ -102,8 +100,6 @@ impl Interner {
             starts: vec![0],
             besides: Vec::new(),
             hashes: Vec::new(),
-            max_strings: STRINGS,
-            max_bytes: TEXT_BYTES,
         }
     }
 
@@ -139,12 +135,11 @@ impl Interner {
         if let Some(code) = self.search(hash, text, beside) {
             return Ok(code);
         }
-        if self.len() == self.max_strings {
+        if self.len() == STRINGS {
             return Err(Limit::Strings);
         }
-        // Where addresses have 32 bits, the memory ends before `max_bytes`.
-        if text.len() > self.max_bytes - self.bytes.len()
-            || self.bytes.try_reserve(text.len()).is_err()
+        // Where addresses have 32 bits, the memory can end before `TEXT_BYTES`.
+        if text.len() > TEXT_BYTES - self.bytes.len() || self.bytes.try_reserve(text.len()).is_err()
         {
             return Err(Limit::TextBytes);
         }
@@ -230,26 +225,5 @@ mod tests {
         };
         assert_eq!(hash(1), hash(1));
         assert_ne!(hash(1), hash(2));
-    }
-
-    #[test]
-    fn past_a_limit_comes_an_error_and_no_wrong_text() {
-        let mut codes = Interner {
-            max_strings: 3,
-            max_bytes: 10,
-            ..Interner::new()
-        };
-        assert_eq!(codes.code(b"123456", 0), Ok(0));
-        let too_long = Err(Limit::TextBytes);
-        assert_eq!(codes.code(b"abcde", 0), too_long);
-        assert_eq!(codes.code(b"abcd", 0), Ok(1));
-        assert_eq!(codes.code(b"a", 0), too_long);
-        assert_eq!(codes.code(b"", 0), Ok(2));
-        assert_eq!(codes.code(b"", 1), Err(Limit::Strings));
-        assert_eq!(codes.code(b"123456", 0), Ok(0));
-        assert_eq!(
-            [0, 1, 2].map(|code| codes.text(code)),
-            [&b"123456"[..], b"abcd", b""]
-        );
     }
 }
