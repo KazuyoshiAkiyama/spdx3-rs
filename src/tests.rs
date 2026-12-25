@@ -461,6 +461,7 @@ fn a_document_in_pieces_is_the_same_document() {
         let in_pieces = reader.finish().unwrap();
         assert_eq!(source(&in_pieces), source(&document), "{name}");
         assert_eq!(in_pieces.report(), document.report(), "{name}");
+        assert_eq!(in_pieces.to_image(), document.to_image(), "{name}");
     }
 }
 
@@ -726,6 +727,10 @@ fn check_edited(document: &Document, model: &Model) {
     let fresh = read(&json);
     check(&fresh, &nodes);
     assert_eq!(source(&fresh), json);
+    assert_eq!(
+        source(&Document::from_image(&document.to_image()).unwrap()),
+        json
+    );
 }
 
 #[test]
@@ -935,6 +940,90 @@ fn a_document_can_be_shared_between_threads() {
     is_send::<(Reader, Change, Undo, Hits, JsonPieces, ReadError, EditError)>();
 }
 
+// Images.
+
+#[test]
+fn an_image_gives_the_same_document() {
+    for (name, bytes, document) in documents() {
+        let image = document.to_image();
+        let copy = Document::from_image(&image).unwrap();
+        assert_eq!(source(&copy), source(&document), "{name}");
+        assert_eq!(copy.report(), document.report(), "{name}");
+        assert_eq!(copy.root_json(), document.root_json(), "{name}");
+        assert_eq!(copy.to_image(), image, "{name}");
+        check(&copy, &nodes_of(&bytes));
+    }
+}
+
+/// Uses all tables of a document that a damaged image gave.
+fn use_all(mut document: Document) {
+    let json = source(&document);
+    write(&document, JsonForm::JavaScript, 1);
+    for node in document.nodes() {
+        node.id();
+        node.class();
+        node.links().for_each(drop);
+        node.referrers().for_each(drop);
+        node.object().iter().for_each(drop);
+    }
+    document.of_class("Element").for_each(drop);
+    document
+        .find("a/B")
+        .nodes(&document)
+        .unwrap()
+        .for_each(drop);
+    if let Some(node) = document.nth(0).map(|node| node.at()) {
+        let mut change = Change::new();
+        change.rename(node, "x").insert(node, "to", "\"x\"");
+        document.apply(change).unwrap();
+        source(&document);
+    }
+    Document::from_image(&document.to_image()).unwrap();
+    read(&json);
+}
+
+#[test]
+fn a_damaged_image_is_an_error_or_a_document_that_works() {
+    let mut random = Random(22);
+    let mut maker = Maker(Random(23));
+    let mut works = 0;
+    let mut errors = 0;
+    for round in 0..6_000 {
+        let nodes = maker.nodes(10);
+        let image = graph(&nodes).to_image();
+        let mut damaged = image.clone();
+        match round % 4 {
+            0 => damaged.truncate(random.below(image.len())),
+            1 => damaged[random.below(image.len())] ^= 1 << random.below(8),
+            2 => {
+                for _ in 0..3 {
+                    damaged[17 + random.below(image.len() - 17)] = random.next() as u8;
+                }
+            }
+            _ => {
+                let at = random.below(image.len());
+                damaged.splice(at..at, [255; 9]);
+            }
+        }
+        match Document::from_image(&damaged) {
+            Err(_) => errors += 1,
+            Ok(document) => {
+                assert!(round % 4 > 0, "a part of an image is no image");
+                works += 1;
+                use_all(document);
+            }
+        }
+    }
+    assert!(works > 500 && errors > 2_000, "{works} {errors}");
+    assert_eq!(Document::from_image(b"").unwrap_err(), ImageError::Damaged);
+    let mut other = Document::new().to_image();
+    other[8] += 1;
+    assert_eq!(
+        Document::from_image(&other).unwrap_err(),
+        ImageError::Version
+    );
+}
+
 // Time in proportion to the size: with a square of it, each of these would take minutes.
 
 #[test]
@@ -988,6 +1077,10 @@ fn chains_and_trees_of_many_nodes_take_linear_time() {
             .for_each(|node| node.referrers().for_each(drop));
         document.revert(&mut undo).unwrap();
         assert_eq!(source(&document), json);
+        assert_eq!(
+            source(&Document::from_image(&document.to_image()).unwrap()),
+            json
+        );
     }
 }
 

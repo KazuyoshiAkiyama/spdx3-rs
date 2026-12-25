@@ -5,11 +5,37 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # spdx3-rs
 
-spdx3-rs is a Rust library for SPDX 3 documents in JSON-LD. It is at an early stage and cannot read a document yet.
+spdx3-rs is a Rust library that reads, searches, edits and writes SPDX 3 documents in JSON-LD. It also compiles to WebAssembly. It is at an early stage: it is not on crates.io, and its API can still change.
 
-The library is planned to read a document, follow the links between its elements, search and change it, and write it back. It is meant to compile to WebAssembly as well.
+```rust,no_run
+use spdx3_rs::{Change, Document, WriteOptions, json_string};
 
-spdx3-rs is not an official product of the SPDX project.
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut document = Document::read(std::fs::File::open("sbom.spdx.json")?)?;
+    for package in document.of_class("software_Package") {
+        println!("{:?}, used by {} nodes", package.object().text("name"), package.referrers().count());
+    }
+
+    let first = document.find("zlib").nodes(&document)?.next().map(|node| node.at());
+    if let Some(node) = first {
+        let mut change = Change::new();
+        change.set(node, "comment", &json_string("checked"));
+        document.apply(change)?;
+    }
+    document.write_json(&WriteOptions::default(), std::io::stdout())?;
+    Ok(())
+}
+```
+
+What you can rely on:
+
+- A document that is read and written keeps its order, its numbers as they are spelled, and properties that SPDX does not define. White space is not kept. Of a repeated key, only the last value stays; `ReadReport` counts what was lost.
+- A change is made whole or not at all, and can be undone.
+- Input that is not a document gives an error. Nesting has a limit of 2,000 levels. `Reader::max_bytes` limits the size of the input.
+
+The library does not validate documents, convert other formats, read SPDX 2 documents, or process JSON-LD in general: it does not expand short ids or apply other contexts. To get a value as a type of your own, give the text of `Value` to a JSON library, for example `serde_json::from_str(&value.to_string())`.
+
+spdx3-rs is not an official product of the SPDX project, and is not related to the crate `spdx-rs`, which is for SPDX 2.
 
 ## License
 

@@ -34,13 +34,13 @@
 
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
-#![expect(dead_code, reason = "the next parts of the store use the rest")]
 
 mod block;
 mod build;
 mod change;
 mod column;
 mod find;
+mod image;
 mod intern;
 mod links;
 mod number;
@@ -55,11 +55,17 @@ mod write;
 pub use build::Reader;
 pub use change::{Change, EditError, Revision, Undo};
 pub use find::{Hits, WrongRevision};
+pub use image::ImageError;
 pub use links::{Link, LinkKey, Target};
 pub use read::{Limit, ReadError};
 pub use store::{Document, ReadReport};
 pub use value::{Array, Key, Node, NodeId, Number, Object, Relationship, Text, TextId, Value};
 pub use write::{JsonForm, JsonPieces, WriteOptions, json_string};
+
+/// Tests the example of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 #[cfg(test)]
 mod cases;
