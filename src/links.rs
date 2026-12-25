@@ -84,7 +84,7 @@ impl Index {
         let mut link_keys = Vec::new();
         let mut plan = |top: Spot, column: &dyn Fn(Spot) -> u32| {
             let mut references = Vec::new();
-            document.each_reference(top, &mut |link, id| {
+            document.each_reference(top, document.children(top), &mut |link, id| {
                 let place = &mut place_of[link as usize];
                 if *place == NONE {
                     *place = link_keys.len() as u32;
@@ -169,11 +169,11 @@ impl Document {
         self.index.get_or_init(|| Index::new(self).into())
     }
 
-    /// Visits the references in the object of a node, with the code of the link key and the place of the id.
-    fn each_reference(&self, top: Spot, visit: &mut impl FnMut(u32, Spot)) {
+    /// Visits the references in members of the object of a node, with the code of the link key and the place of the id.
+    fn each_reference(&self, top: Spot, members: Children<'_>, visit: &mut impl FnMut(u32, Spot)) {
         let is_relationship = self.is_relationship(top);
         // The open objects and arrays, each with the link key of its items.
-        let mut open = vec![(self.children(top), NONE)];
+        let mut open = vec![(members, NONE)];
         while let Some((children, link)) = open.last_mut() {
             let Some((key, value)) = children.next() else {
                 open.pop();
@@ -210,10 +210,15 @@ impl Document {
             .any(|class| self.parts(class).0.ends_with(b"Relationship"))
     }
 
-    pub(crate) fn links_of(&self, node: u32) -> impl Iterator<Item = Link<'_>> {
+    /// The links from a node, or only those from its property `only`.
+    pub(crate) fn links_of(&self, node: u32, only: Option<Key>) -> impl Iterator<Item = Link<'_>> {
         let mut found = Vec::new();
         let from = Node::new(self, node);
-        self.each_reference(from.top(), &mut |link, id| {
+        let mut members = self.children(from.top());
+        if let Some(key) = only {
+            members = members.only(key.0);
+        }
+        self.each_reference(from.top(), members, &mut |link, id| {
             found.push((link, payload(self.word(id)) as u32));
         });
         found.into_iter().map(move |(link, id)| Link {

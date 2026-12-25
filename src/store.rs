@@ -615,6 +615,13 @@ pub struct Children<'a> {
 }
 
 impl Children<'_> {
+    /// Only the member under a key.
+    pub fn only(mut self, key: u32) -> Self {
+        self.rest = self.find(|&(other, _)| other == key).into_iter().collect();
+        self.left = 0;
+        self
+    }
+
     fn sort(&mut self, form: JsonForm) {
         let document = self.document;
         let members: Vec<_> = self.by_ref().collect();

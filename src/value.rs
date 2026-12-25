@@ -386,7 +386,7 @@ impl<'a> Node<'a> {
 
     /// The references of the node and of the objects inside of it, in the order of the document. An id that stands there twice comes twice.
     pub fn links(self) -> impl Iterator<Item = Link<'a>> {
-        self.document.links_of(self.number)
+        self.document.links_of(self.number, None)
     }
 
     /// The references to the node, in the order of the nodes that have them. With a repeated id, the first node gets them all.
@@ -451,17 +451,18 @@ impl<'a> Relationship<'a> {
 
     /// What its `from` names.
     pub fn from(self) -> impl Iterator<Item = Target<'a>> {
-        self.ends(LinkKey::From)
+        self.ends("from", LinkKey::From)
     }
 
     /// What its `to` names.
     pub fn to(self) -> impl Iterator<Item = Target<'a>> {
-        self.ends(LinkKey::To)
+        self.ends("to", LinkKey::To)
     }
 
-    fn ends(self, key: LinkKey) -> impl Iterator<Item = Target<'a>> {
-        self.0
-            .links()
+    fn ends(self, name: &str, key: LinkKey) -> impl Iterator<Item = Target<'a>> + use<'a> {
+        let Node { document, number } = self.0;
+        let name = document.key(name).into_iter();
+        name.flat_map(move |name| document.links_of(number, Some(name)))
             .filter(move |link| link.key == key)
             .map(|link| link.to)
     }

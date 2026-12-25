@@ -1121,6 +1121,13 @@ fn chains_and_trees_of_many_nodes_take_linear_time() {
             .map(|node| node.referrers().count())
             .sum::<usize>();
         assert!(links >= COUNT && known <= links);
+        // One relationship can have all nodes as its `to`, and be asked for its `from` by each of them.
+        let relationships = document
+            .nodes()
+            .flat_map(|node| node.referrers())
+            .filter_map(|link| link.from.relationship());
+        let ends = relationships.map(|relationship| relationship.from().count());
+        assert!(ends.sum::<usize>() <= links);
         assert!(document.find("URN:0").nodes(&document).unwrap().count() > 0);
         let json = source(&document);
 
