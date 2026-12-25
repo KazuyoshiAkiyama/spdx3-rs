@@ -431,8 +431,8 @@ pub fn array_index(key: &[u8]) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::cases::{cases, fixtures};
+    use crate::model::parse;
     use crate::read::ReadError;
-    use crate::tree::parse;
 
     fn rewrite(input: &[u8], form: JsonForm, indent: u8) -> Result<String, ReadError> {
         Ok(parse(input)?.json(form, indent))

@@ -72,8 +72,8 @@ struct Readme;
 #[cfg(test)]
 mod cases;
 #[cfg(test)]
+mod model;
+#[cfg(test)]
 mod random;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tree;
