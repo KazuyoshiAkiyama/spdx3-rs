@@ -553,8 +553,7 @@ pub struct Reader {
     builder: RootBuilder,
     bytes: u64,
     max_bytes: u64,
-    /// Where the piece with the first error ends.
-    failed: Option<u64>,
+    failed: bool,
 }
 
 impl Default for Reader {
@@ -577,13 +576,13 @@ impl Reader {
             },
             bytes: 0,
             max_bytes: u64::MAX,
-            failed: None,
+            failed: false,
         }
     }
 
     /// Sets the longest input that is read. Without it there is no such limit.
     ///
-    /// This does not bound the memory: a document of many small objects was seen to take 27 times the size of its text.
+    /// This does not bound the memory, which can be many times the size of the text.
     pub fn max_bytes(mut self, bytes: u64) -> Reader {
         self.max_bytes = bytes;
         self
@@ -591,10 +590,10 @@ impl Reader {
 
     /// Reads the next piece of the text. A piece can end anywhere, also inside a character.
     ///
-    /// After an error, each further call gives [`ReadError::Syntax`].
+    /// After an error, each further call gives [`ReadError::Failed`].
     pub fn push(&mut self, chunk: &[u8]) -> Result<(), ReadError> {
-        if let Some(offset) = self.failed {
-            return Err(ReadError::Syntax { offset });
+        if self.failed {
+            return Err(ReadError::Failed);
         }
         self.bytes += chunk.len() as u64;
         let read = if self.bytes > self.max_bytes {
@@ -602,9 +601,7 @@ impl Reader {
         } else {
             self.parser.push(chunk, &mut self.builder)
         };
-        if read.is_err() {
-            self.failed = Some(self.bytes);
-        }
+        self.failed = read.is_err();
         read
     }
 

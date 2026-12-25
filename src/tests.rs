@@ -495,6 +495,10 @@ fn a_root_without_a_graph_is_the_node() {
     assert!(document.get("urn:a").unwrap().is("Agent"));
     assert_eq!(source(&document), json);
     assert!(!document.report().standard_context);
+    assert_eq!(
+        document.context_json().as_deref(),
+        Some(r#""https://example.org""#)
+    );
 
     let ann = document.get("urn:a").unwrap().at();
     // What is refused would have no nodes, or could not be read again.
@@ -557,8 +561,8 @@ fn what_is_no_document_is_an_error() {
         reader.push(b"1").unwrap_err(),
         ReadError::TooLarge(Limit::InputBytes)
     );
-    assert!(reader.push(b"1").is_err());
-    assert!(reader.finish().is_err());
+    assert_eq!(reader.push(b"1"), Err(ReadError::Failed));
+    assert_eq!(reader.finish().unwrap_err(), ReadError::Failed);
     struct Broken;
     impl std::io::Read for Broken {
         fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
@@ -584,7 +588,7 @@ fn the_report_tells_what_was_lost() {
     let context = r#"["https://spdx.org/rdf/3.0.1/spdx-context.jsonld",{"p":"urn:x"}]"#;
     let document = read(&format!(r#"{{"@graph":[],"@context":{context}}}"#));
     assert!(!document.report().standard_context);
-    assert_eq!(document.context_json(), Some(context));
+    assert_eq!(document.context_json().as_deref(), Some(context));
     assert!(Document::new().report().standard_context);
     assert!(Document::new().is_empty());
 }
@@ -786,7 +790,7 @@ fn an_edited_document_equals_a_fresh_read_of_its_output() {
             }
             // Another way forward from here.
             let mut model = states[0].clone();
-            model.resize(document.node_count(), None);
+            model.resize(document.next_number(), None);
             let mut change = Change::new();
             operate(&mut maker, &mut model, &mut change);
             document.apply(change).unwrap();
@@ -797,7 +801,7 @@ fn an_edited_document_equals_a_fresh_read_of_its_output() {
 
 impl Document {
     /// The number that the next node gets.
-    fn node_count(&self) -> usize {
+    fn next_number(&self) -> usize {
         let mut clone = self.clone();
         let undo = clone.apply(Change::new().append("{}").clone()).unwrap();
         u32::from(undo.changed()[0]) as usize
@@ -862,7 +866,7 @@ fn a_change_is_made_whole_or_not_at_all() {
             "operation 5: the root has no empty @graph",
         ),
     ];
-    let revision = document.revision();
+    let (revision, sizes) = (document.revision(), document.sizes());
     for (add, expected) in cases {
         let mut change = start();
         add(&mut change, a, b);
@@ -872,6 +876,8 @@ fn a_change_is_made_whole_or_not_at_all() {
             (json, revision)
         );
         assert_eq!((document.len(), document.nth(1).unwrap().at()), (2, b));
+        assert_eq!(document.sizes(), sizes, "it frees what it brought");
+        assert!(document.get("c").is_none() && document.get("a").is_some());
     }
     let undo = document.apply(start()).unwrap();
     let appended = document.nth(1).unwrap().at();
@@ -1089,6 +1095,15 @@ fn a_damaged_image_is_an_error_or_a_document_that_works() {
     }
     assert!(works > 500 && errors > 2_000, "{works} {errors}");
     assert_eq!(Document::from_image(b"").unwrap_err(), ImageError::Damaged);
+    // Two strings of 2 bytes become one of 1 byte and one of 3, which cuts a character.
+    let mut image = graph(&[r#"{"x":["é","ab"]}"#]).to_image();
+    let texts = b"\x02\x04\x04\xc3\xa9ab";
+    let at = image.windows(texts.len()).position(|part| part == texts);
+    image[at.unwrap() + 1..][..2].copy_from_slice(&[2, 6]);
+    assert_eq!(
+        Document::from_image(&image).unwrap_err(),
+        ImageError::Damaged
+    );
     let mut other = Document::new().to_image();
     other[8] += 1;
     assert_eq!(

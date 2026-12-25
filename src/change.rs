@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::build::{Cells, Codes, Keys};
 use crate::find::WrongRevision;
@@ -254,7 +254,9 @@ fn exchange(map: &mut BTreeMap<u32, u32>, key: u32, value: Option<u32>) -> Optio
 impl Document {
     /// Makes a change, and gives the way back.
     ///
-    /// The time depends on the change and on the number of nodes that were edited before, not on the size of the document. But the next search for an id or for referrers takes time in proportion to it, so put changes that belong together into one [`Change`].
+    /// The first change that names an id, and the first call for ids or links after any change, take time in proportion to the document. So put changes that belong together into one [`Change`].
+    ///
+    /// What a change brought stays in memory after [`Document::revert`], which can make it again. Only a document from [`Document::from_image`] of [`Document::to_image`] is without it.
     pub fn apply(&mut self, change: Change) -> Result<Undo, EditError> {
         let mut undo = Undo {
             identity: self.identity.number(),
@@ -265,9 +267,11 @@ impl Document {
             renamed: BTreeMap::new(),
             root: self.root.clone(),
         };
+        let before = self.sizes();
         for (operation, change) in change.0.into_iter().enumerate() {
             if let Err(error) = self.operate(change, &mut undo) {
                 self.exchange(&mut undo);
+                self.cut(before);
                 self.enter(undo.to);
                 return Err(match error {
                     Refusal::Json(error) => EditError::Json { operation, error },
@@ -299,6 +303,42 @@ impl Document {
     /// Unstable: it can change before version 1.0.
     pub fn revision(&self) -> Revision {
         self.revision
+    }
+
+    /// The sizes of what edits add to.
+    pub(crate) fn sizes(&self) -> [usize; 7] {
+        [
+            self.pattern.len(),
+            self.cells,
+            self.moved_values.len(),
+            self.grown.len(),
+            self.more_texts.len(),
+            self.more_ids.len(),
+            self.more_bytes,
+        ]
+    }
+
+    /// Takes away what a refused change added.
+    fn cut(&mut self, sizes: [usize; 7]) {
+        let [
+            pattern,
+            cells,
+            moved_values,
+            grown,
+            more_texts,
+            more_ids,
+            more_bytes,
+        ] = sizes;
+        self.pattern.truncate(pattern);
+        self.cells = cells;
+        self.moved_values.truncate(moved_values);
+        self.grown.truncate(grown);
+        self.more_texts.truncate(more_texts);
+        if more_ids < self.more_ids.len() {
+            self.more_ids.truncate(more_ids);
+            self.id_table = OnceLock::new();
+        }
+        self.more_bytes = more_bytes;
     }
 
     fn exchange(&mut self, undo: &mut Undo) {

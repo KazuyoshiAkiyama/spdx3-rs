@@ -3,6 +3,7 @@
 
 //! The tables of a document. What was read stays as it is in `Base`, and an edited node is written anew at the end of `Document::pattern`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -265,7 +266,7 @@ impl Identity {
     }
 }
 
-/// An SPDX 3 document: the objects of `@graph`, which are called nodes here, in little memory.
+/// An SPDX 3 document: the objects of `@graph`, which are called nodes here, in one store.
 ///
 /// It can be shared between threads. A clone is cheap, because it shares what was read.
 ///
@@ -374,9 +375,12 @@ impl Document {
         self.root.as_ref().map(|root| root.json.as_str())
     }
 
-    /// The value of `@context` as JSON.
-    pub fn context_json(&self) -> Option<&str> {
-        self.root.as_ref()?.context.as_deref()
+    /// The value of `@context` of the root as JSON.
+    pub fn context_json(&self) -> Option<Cow<'_, str>> {
+        match &self.root {
+            Some(root) => root.context.as_deref().map(Cow::Borrowed),
+            None => self.context().map(Cow::Owned),
+        }
     }
 
     pub(crate) fn context(&self) -> Option<String> {
@@ -385,11 +389,11 @@ impl Document {
     }
 
     pub(crate) fn has_standard_context(&self) -> bool {
-        let context = match &self.root {
-            Some(root) => root.context.clone(),
-            None => self.context(),
+        let context = self.context_json();
+        let standard = |version| {
+            let url = format!("\"{}\"", context_of(version));
+            context.as_deref() == Some(url.as_str())
         };
-        let standard = |version| Some(format!("\"{}\"", context_of(version))) == context;
         schema::VERSIONS.iter().any(|version| standard(version))
     }
 

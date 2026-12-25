@@ -39,6 +39,8 @@ pub enum ReadError {
         /// The place in bytes of the bracket that opens one level too many.
         offset: u64,
     },
+    /// An earlier call of this [`Reader`](crate::Reader) gave an error.
+    Failed,
     /// The input is past a limit of this library, or past [`Reader::max_bytes`](crate::Reader::max_bytes).
     TooLarge(Limit),
 }
@@ -74,6 +76,7 @@ impl fmt::Display for ReadError {
             ReadError::TooDeep { offset } => {
                 write!(f, "more than {DEPTH} levels at byte {offset}")
             }
+            ReadError::Failed => f.write_str("the reader gave an error before"),
             ReadError::TooLarge(limit) => write!(f, "past the limit of {limit:?}"),
         }
     }
