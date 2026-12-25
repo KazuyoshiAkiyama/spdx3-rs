@@ -26,6 +26,39 @@ pub fn is_exact(text: &str) -> bool {
     value.is_finite() && decimal(text) == decimal(&format!("{value:e}"))
 }
 
+/// Writes the number as `JSON.stringify(JSON.parse(text))` of JavaScript.
+pub fn write_javascript(out: &mut Vec<u8>, text: &str) {
+    let value = to_f64(text);
+    if value.is_infinite() {
+        return out.extend_from_slice(b"null");
+    }
+    let text = format!("{:e}", value.abs());
+    let (digits, last) = decimal(&text).unwrap_or_default();
+    if digits.is_empty() {
+        return out.push(b'0');
+    }
+    if value < 0.0 {
+        out.push(b'-');
+    }
+    let zeros = |count: i128| "0".repeat(count as usize);
+    // The value is 0.DIGITS times ten to the power of `point`.
+    let point = last + digits.len() as i128;
+    let written = match point {
+        1..=21 if last >= 0 => digits + &zeros(last),
+        1..=21 => {
+            let (whole, fraction) = digits.split_at(point as usize);
+            format!("{whole}.{fraction}")
+        }
+        -5..=0 => format!("0.{}{digits}", zeros(-point)),
+        _ => {
+            let (first, rest) = digits.split_at(1);
+            let dot = if rest.is_empty() { "" } else { "." };
+            format!("{first}{dot}{rest}e{:+}", point - 1)
+        }
+    };
+    out.extend_from_slice(written.as_bytes());
+}
+
 fn to_f64(text: &str) -> f64 {
     text.parse()
         .expect("each number of the JSON grammar is one of Rust")
