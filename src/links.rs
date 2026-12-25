@@ -3,10 +3,9 @@
 
 //! The links between nodes, and the way from an id to its nodes.
 
-use std::hash::{DefaultHasher, Hasher};
-
 use crate::build::Role;
 use crate::column::Links;
+use crate::intern::Table;
 use crate::store::*;
 use crate::value::{Key, Node, Text};
 
@@ -278,61 +277,36 @@ impl Document {
             .map(|node| Node::new(self, node))
     }
 
-    fn id_hash(&self, id: &[u8]) -> usize {
-        let mut hasher = DefaultHasher::new();
-        hasher.write_u64(self.seed);
-        hasher.write(id);
-        hasher.finish() as usize
-    }
-
-    fn new_id_table(&self) -> Vec<u32> {
-        let mut table = vec![0; (self.id_count() * 2 + 2).next_power_of_two()];
-        let mut id = Vec::new();
-        for code in 0..self.id_count() as u32 {
-            let (start, end) = self.parts(cell(ID, code));
-            id.clear();
-            id.extend_from_slice(start);
-            id.extend_from_slice(end);
-            enter(&mut table, self.id_hash(&id), code);
-        }
-        table
+    /// The hash of the id with a code.
+    fn id_hash(&self, table: &Table, code: u32) -> u32 {
+        let (start, end) = self.parts(cell(ID, code));
+        table.hash(&[start, end].concat(), 0)
     }
 
     /// The code of an id. A code that a rename gave another id is passed over.
-    // Of two codes with one id, the later one was made while the first was renamed, and the table has the first one first.
+    // Of two codes with one id, the later one was made while the first was renamed, and `Table` finds the first one.
     pub(crate) fn find_id(&self, id: &[u8]) -> Option<u32> {
-        let table = self.id_table.get_or_init(|| self.new_id_table());
-        let mut at = self.id_hash(id);
-        loop {
-            let code = table[at & (table.len() - 1)].checked_sub(1)?;
-            let (start, end) = self.parts(cell(ID, code));
-            if id.strip_prefix(start) == Some(end) && !self.renamed.contains_key(&code) {
-                return Some(code);
+        let table = self.id_table.get_or_init(|| {
+            let mut table = Table::new(self.id_count() + 1);
+            for code in 0..self.id_count() as u32 {
+                table.enter(code, |table, code| self.id_hash(table, code));
             }
-            at = at.wrapping_add(1);
-        }
+            table
+        });
+        table.find(table.hash(id, 0), |code| {
+            let (start, end) = self.parts(cell(ID, code));
+            id.strip_prefix(start) == Some(end) && !self.renamed.contains_key(&code)
+        })
     }
 
     /// Adds an id that `find_id` does not find.
     pub(crate) fn add_id(&mut self, id: &[u8]) -> u32 {
         let code = self.id_count() as u32;
-        let hash = self.id_hash(id);
         self.more_ids.push(id.to_vec());
-        let half = self.id_count();
-        match self.id_table.get_mut() {
-            Some(table) if half * 2 <= table.len() => enter(table, hash, code),
-            _ => self.id_table = Default::default(),
+        if let Some(mut table) = self.id_table.take() {
+            table.enter(code, |table, code| self.id_hash(table, code));
+            self.id_table = table.into();
         }
         code
     }
-}
-
-/// Puts a code at the first free place from its hash on.
-fn enter(table: &mut [u32], hash: usize, code: u32) {
-    let mask = table.len() - 1;
-    let mut at = hash & mask;
-    while table[at] != 0 {
-        at = (at + 1) & mask;
-    }
-    table[at] = code + 1;
 }

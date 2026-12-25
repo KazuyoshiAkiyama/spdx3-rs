@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use crate::build::{Keys, keys_of, random_seed};
+use crate::build::{Keys, keys_of};
 use crate::column::{Bits, Column, Packer, unfold};
 use crate::limits::{DEPTH, NODES, STRINGS, TEXT_BYTES, VALUES};
 use crate::number::is_number;
@@ -220,8 +220,8 @@ impl<'a> Input<'a> {
         Ok(strings)
     }
 
-    fn keys(&mut self, seed: u64) -> Read<Keys> {
-        let mut keys = Keys::new(seed);
+    fn keys(&mut self) -> Read<Keys> {
+        let mut keys = Keys::new();
         let names = self.strings()?;
         for (at, name) in (0..).zip(names.iter()) {
             check(keys.code(name).is_ok_and(|code| code == at))?;
@@ -406,8 +406,7 @@ impl Document {
             standard_context: false,
         };
         let root = input.strings()?;
-        let seed = random_seed();
-        let keys = input.keys(seed)?;
+        let keys = input.keys()?;
         let prefixes = input.strings()?;
         let tails = input.strings()?;
         let mut last = 0;
@@ -473,7 +472,7 @@ impl Document {
             prefix_of,
             prefixes,
         };
-        let mut document = Document::from_base(base, keys, pattern, cells as usize, seed);
+        let mut document = Document::from_base(base, keys, pattern, cells as usize);
         if root.count == 1 {
             let read = Document::from_slice(root.get(0)).map_err(|_| ImageError::Damaged)?;
             check(read.is_empty() && read.root.is_some())?;

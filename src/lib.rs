@@ -57,6 +57,7 @@ pub use build::Reader;
 pub use change::{Change, EditError, Revision, Undo};
 pub use find::{Hits, WrongRevision};
 pub use image::ImageError;
+pub use intern::set_hash_seed;
 pub use links::{Link, LinkKey, Target};
 pub use read::{Limit, ReadError};
 pub use store::{Document, ReadReport};

@@ -4,7 +4,6 @@
 //! Turns the events of the parser into the tables of a document.
 
 use std::collections::BTreeMap;
-use std::hash::{BuildHasher, RandomState};
 use std::io::Read;
 use std::sync::Arc;
 
@@ -50,12 +49,12 @@ struct ShapeFacts {
 }
 
 impl Keys {
-    pub fn new(seed: u64) -> Keys {
+    pub fn new() -> Keys {
         Keys {
-            names: Interner::new(seed),
+            names: Interner::new(),
             roles: Vec::new(),
             lossy: BTreeMap::new(),
-            shapes: Interner::new(seed),
+            shapes: Interner::new(),
             facts: Vec::new(),
         }
     }
@@ -335,7 +334,6 @@ impl Codes for Interners {
 
 /// Nodes on their way into a document. Nodes of one structure and type are a group.
 struct Builder {
-    seed: u64,
     codes: Interners,
     value: Cells,
     /// Each pattern once: the cells of a node with the numbers from 0 on in place of the strings, and behind them the cells of its type.
@@ -352,18 +350,17 @@ struct Builder {
 }
 
 impl Builder {
-    fn new(seed: u64) -> Builder {
+    fn new() -> Builder {
         Builder {
-            seed,
             codes: Interners {
-                keys: Keys::new(seed),
-                texts: Interner::new(seed),
-                prefixes: Interner::new(seed),
-                tails: Interner::new(seed),
+                keys: Keys::new(),
+                texts: Interner::new(),
+                prefixes: Interner::new(),
+                tails: Interner::new(),
                 last_prefix: 0,
             },
             value: Cells::default(),
-            patterns: Interner::new(seed),
+            patterns: Interner::new(),
             pattern: Vec::new(),
             widths: Vec::new(),
             group_of: Vec::new(),
@@ -470,7 +467,7 @@ impl Builder {
         };
         let pattern = pattern.as_chunks().0.iter();
         let pattern = pattern.map(|&word| u32::from_le_bytes(word)).collect();
-        Document::from_base(base, codes.keys, pattern, self.cells, self.seed)
+        Document::from_base(base, codes.keys, pattern, self.cells)
     }
 }
 
@@ -580,18 +577,14 @@ impl Default for Reader {
 impl Reader {
     /// A reader that has read nothing.
     pub fn new() -> Reader {
-        Reader::with_seed(random_seed())
-    }
-
-    fn with_seed(seed: u64) -> Reader {
         Reader {
             parser: Parser::new(),
             builder: RootBuilder {
                 at: At::Start,
-                root: Builder::new(seed),
+                root: Builder::new(),
                 has_type: false,
                 has_graph: false,
-                nodes: Builder::new(seed),
+                nodes: Builder::new(),
             },
             bytes: 0,
             max_bytes: u64::MAX,
@@ -605,14 +598,6 @@ impl Reader {
     pub fn max_bytes(mut self, bytes: u64) -> Reader {
         self.max_bytes = bytes;
         self
-    }
-
-    /// Sets the number that keeps an attacker from preparing strings with equal hashes. Call it before the first `push`.
-    ///
-    /// On other targets the standard library has a random number for this.
-    #[cfg(target_arch = "wasm32")]
-    pub fn hash_seed(self, seed: u64) -> Reader {
-        Reader::with_seed(seed).max_bytes(self.max_bytes)
     }
 
     /// Reads the next piece of the text. A piece can end anywhere, also inside a character.
@@ -661,10 +646,6 @@ impl Reader {
     }
 }
 
-pub fn random_seed() -> u64 {
-    RandomState::new().hash_one(0)
-}
-
 impl Document {
     /// Reads a document from a file, a socket or another source of bytes.
     ///
@@ -697,7 +678,7 @@ impl Document {
 
     /// The same document without what edits left behind.
     pub(crate) fn rebuilt(&self) -> Document {
-        let mut builder = Builder::new(self.seed);
+        let mut builder = Builder::new();
         for node in self.nodes() {
             self.events(node.top(), JsonForm::Source, &mut |event| {
                 builder

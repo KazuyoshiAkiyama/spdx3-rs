@@ -11,6 +11,7 @@ use crate::build::{Keys, Role};
 use crate::change::Revision;
 use crate::column::Column;
 use crate::find::Lowered;
+use crate::intern::Table;
 use crate::links::Index;
 use crate::read::Event;
 use crate::schema;
@@ -295,10 +296,9 @@ pub struct Document {
     pub(crate) report: ReadReport,
     pub(crate) identity: Identity,
     pub(crate) revision: Revision,
-    pub(crate) seed: u64,
     pub(crate) index: OnceLock<Arc<Index>>,
-    /// The code of each id + 1 at the first free place from its hash on, or 0. At most half full.
-    pub(crate) id_table: OnceLock<Vec<u32>>,
+    /// The codes of all ids.
+    pub(crate) id_table: OnceLock<Table>,
     pub(crate) lowered: OnceLock<Arc<Lowered>>,
 }
 
@@ -328,13 +328,7 @@ impl Document {
         Document::from_slice(json.as_bytes()).expect("this is a document")
     }
 
-    pub(crate) fn from_base(
-        base: Base,
-        keys: Keys,
-        pattern: Vec<u32>,
-        cells: usize,
-        seed: u64,
-    ) -> Document {
+    pub(crate) fn from_base(base: Base, keys: Keys, pattern: Vec<u32>, cells: usize) -> Document {
         Document {
             node_count: base.places.count() as u32,
             base: Arc::new(base),
@@ -353,7 +347,6 @@ impl Document {
             report: ReadReport::default(),
             identity: Identity(unique()),
             revision: Revision::next(),
-            seed,
             index: OnceLock::new(),
             id_table: OnceLock::new(),
             lowered: OnceLock::new(),

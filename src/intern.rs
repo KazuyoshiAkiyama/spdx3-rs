@@ -3,39 +3,105 @@
 
 //! Gives equal strings one number.
 
-use std::hash::{DefaultHasher, Hasher};
+use std::hash::{BuildHasher, DefaultHasher, Hasher, RandomState};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::limits::{STRINGS, TEXT_BYTES};
 use crate::read::{Limit, ReadError};
 
+static SEED: AtomicU64 = AtomicU64::new(0);
+
+/// Makes the hashes of all documents that are read or opened after the call depend on a secret number.
+///
+/// Whoever knows the hashes can write a document that takes very long to read. On most targets the standard library has random keys that prevent this.
+/// On `wasm32-unknown-unknown` it has none, so a program there should give a random number before it reads a document of a stranger.
+pub fn set_hash_seed(seed: u64) {
+    SEED.store(seed, Ordering::Relaxed);
+}
+
+/// A hasher that has read the seed.
+fn seeded(state: &RandomState) -> DefaultHasher {
+    let mut hasher = state.build_hasher();
+    hasher.write_u64(SEED.load(Ordering::Relaxed));
+    hasher
+}
+
+/// Finds numbers from 0 on by the hash of what they stand for.
+#[derive(Clone)]
+pub struct Table {
+    seeded: DefaultHasher,
+    /// Code + 1 at the first free place from its hash on, or 0. At most half full, and its length is a power of 2.
+    places: Vec<u32>,
+}
+
+impl Table {
+    /// With room for `count` codes before it grows.
+    pub fn new(count: usize) -> Table {
+        Table {
+            seeded: seeded(&RandomState::new()),
+            places: vec![0; (count * 2).next_power_of_two()],
+        }
+    }
+
+    pub fn hash(&self, text: &[u8], beside: u32) -> u32 {
+        let mut hasher = self.seeded.clone();
+        hasher.write_u32(beside);
+        hasher.write(text);
+        hasher.finish() as u32
+    }
+
+    /// Of several codes that fit, the one that was entered first.
+    pub fn find(&self, hash: u32, fits: impl Fn(u32) -> bool) -> Option<u32> {
+        let mask = self.places.len() - 1;
+        let mut at = hash as usize & mask;
+        loop {
+            let code = self.places[at].checked_sub(1)?;
+            if fits(code) {
+                return Some(code);
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    /// Enters the next code. `hash_of` gives the hash of each code up to it.
+    pub fn enter(&mut self, code: u32, mut hash_of: impl FnMut(&Table, u32) -> u32) {
+        let mut from = code;
+        if (code as usize + 1) * 2 > self.places.len() {
+            self.places = vec![0; self.places.len() * 2];
+            from = 0;
+        }
+        let mask = self.places.len() - 1;
+        for code in from..=code {
+            let mut at = hash_of(self, code) as usize & mask;
+            while self.places[at] != 0 {
+                at = (at + 1) & mask;
+            }
+            self.places[at] = code + 1;
+        }
+    }
+}
+
 /// Distinct pairs of a string and a word beside it. Their codes count up from 0 in the order of the first use.
 #[derive(Clone)]
 pub struct Interner {
-    /// Has read the seed.
-    seeded: DefaultHasher,
+    table: Table,
     bytes: Vec<u8>,
     /// Where each string starts in `bytes`, and where the last one ends.
     starts: Vec<u32>,
     besides: Vec<u32>,
     hashes: Vec<u32>,
-    /// Code + 1 at the first free place from the hash on, or 0. At most half full, and its length is a power of 2.
-    table: Vec<u32>,
     max_strings: usize,
     max_bytes: usize,
 }
 
 impl Interner {
-    /// The seed must be a secret from whoever wrote the input, or equal hashes can be made on purpose.
-    pub fn new(seed: u64) -> Interner {
-        let mut seeded = DefaultHasher::new();
-        seeded.write_u64(seed);
+    pub fn new() -> Interner {
         Interner {
-            seeded,
+            table: Table::new(512),
             bytes: Vec::new(),
             starts: vec![0],
             besides: Vec::new(),
             hashes: Vec::new(),
-            table: vec![0; 1024],
             max_strings: STRINGS,
             max_bytes: TEXT_BYTES,
         }
@@ -54,42 +120,25 @@ impl Interner {
         self.besides[code as usize]
     }
 
-    fn hash(&self, text: &[u8], beside: u32) -> u32 {
-        let mut hasher = self.seeded.clone();
-        hasher.write_u32(beside);
-        hasher.write(text);
-        hasher.finish() as u32
-    }
-
-    /// The code of the pair, or the free place in the table where it belongs.
-    fn search(&self, hash: u32, text: &[u8], beside: u32) -> Result<u32, usize> {
-        let mask = self.table.len() - 1;
-        let mut at = hash as usize & mask;
-        while self.table[at] != 0 {
-            let code = self.table[at] - 1;
-            if self.hashes[code as usize] == hash
+    fn search(&self, hash: u32, text: &[u8], beside: u32) -> Option<u32> {
+        self.table.find(hash, |code| {
+            self.hashes[code as usize] == hash
                 && self.beside(code) == beside
                 && self.text(code) == text
-            {
-                return Ok(code);
-            }
-            at = (at + 1) & mask;
-        }
-        Err(at)
+        })
     }
 
     /// The code of the pair, if it has one.
     pub fn find(&self, text: &[u8], beside: u32) -> Option<u32> {
-        self.search(self.hash(text, beside), text, beside).ok()
+        self.search(self.table.hash(text, beside), text, beside)
     }
 
     /// The code of the pair, which is new if the pair is. After an error nothing has changed.
     pub fn code(&mut self, text: &[u8], beside: u32) -> Result<u32, ReadError> {
-        let hash = self.hash(text, beside);
-        let at = match self.search(hash, text, beside) {
-            Ok(code) => return Ok(code),
-            Err(at) => at,
-        };
+        let hash = self.table.hash(text, beside);
+        if let Some(code) = self.search(hash, text, beside) {
+            return Ok(code);
+        }
         if self.len() == self.max_strings {
             return Err(ReadError::TooLarge(Limit::Strings));
         }
@@ -103,28 +152,14 @@ impl Interner {
         self.starts.push(self.bytes.len() as u32);
         self.besides.push(beside);
         self.hashes.push(hash);
-        self.table[at] = self.len() as u32;
-        if self.len() * 2 > self.table.len() {
-            self.grow();
-        }
-        Ok(self.len() as u32 - 1)
+        let code = self.len() as u32 - 1;
+        self.table.enter(code, |_, code| self.hashes[code as usize]);
+        Ok(code)
     }
 
     /// The bytes of all strings, where each starts and the last one ends, and the words beside them.
     pub fn into_parts(self) -> (Vec<u8>, Vec<u32>, Vec<u32>) {
         (self.bytes, self.starts, self.besides)
-    }
-
-    fn grow(&mut self) {
-        let mask = self.table.len() * 2 - 1;
-        self.table = vec![0; mask + 1];
-        for (code, &hash) in (1..).zip(&self.hashes) {
-            let mut at = hash as usize & mask;
-            while self.table[at] != 0 {
-                at = (at + 1) & mask;
-            }
-            self.table[at] = code;
-        }
     }
 }
 
@@ -134,7 +169,7 @@ mod tests {
 
     #[test]
     fn a_pair_keeps_its_code_and_codes_count_up() {
-        let mut codes = Interner::new(1);
+        let mut codes = Interner::new();
         let words: Vec<_> = (0..5_000).map(|n| format!("word {n}")).collect();
         for _ in 0..2 {
             for (code, word) in (0..).step_by(2).zip(&words) {
@@ -154,28 +189,26 @@ mod tests {
     /// Among 300,000 hashes of 32 bits about 10 pairs are equal.
     #[test]
     fn equal_hashes_do_not_join_what_differs() {
-        let mut codes = Interner::new(1);
+        let mut codes = Interner::new();
         for n in 0..300_000u32 {
             assert_eq!(codes.code(b"x", n), Ok(n));
         }
-        let mut codes = Interner::new(1);
+        let mut codes = Interner::new();
         for n in 0..300_000u32 {
             assert_eq!(codes.code(&n.to_le_bytes(), 0), Ok(n));
         }
     }
 
     #[test]
-    fn the_hashes_depend_on_the_seed_and_the_codes_do_not() {
-        let codes = |seed| {
-            let mut interner = Interner::new(seed);
-            let codes: Vec<_> = (0..3_000u32)
-                .map(|n| interner.code(&(n * n % 1_009).to_le_bytes(), 0))
-                .collect();
-            (codes, interner.hashes)
+    fn the_hashes_depend_on_the_seed() {
+        // `wasm32-unknown-unknown` has the same state in each run.
+        let state = RandomState::new();
+        let hash = |seed| {
+            set_hash_seed(seed);
+            seeded(&state).finish()
         };
-        let ((codes_1, hashes_1), (codes_2, hashes_2)) = (codes(1), codes(2));
-        assert_eq!(codes_1, codes_2);
-        assert_ne!(hashes_1, hashes_2);
+        assert_eq!(hash(1), hash(1));
+        assert_ne!(hash(1), hash(2));
     }
 
     #[test]
@@ -183,7 +216,7 @@ mod tests {
         let mut codes = Interner {
             max_strings: 3,
             max_bytes: 10,
-            ..Interner::new(1)
+            ..Interner::new()
         };
         assert_eq!(codes.code(b"123456", 0), Ok(0));
         let too_long = Err(ReadError::TooLarge(Limit::TextBytes));
