@@ -72,8 +72,56 @@ fn push_strings<'a>(out: &mut Vec<u8>, strings: impl ExactSizeIterator<Item = &'
     push(out, strings.len() as u64);
     strings
         .clone()
-        .for_each(|text| push(out, text.len() as u64));
-    strings.for_each(|text| out.extend_from_slice(text));
+        .for_each(|text| push(out, (text.len() as u64) << 1 | u64::from(is_hash(text))));
+    for text in strings {
+        if is_hash(text) {
+            let digit = |digit: u8| {
+                if digit < b'a' {
+                    digit - b'0'
+                } else {
+                    digit - b'a' + 10
+                }
+            };
+            let pairs = text.as_chunks::<2>().0.iter();
+            out.extend(pairs.map(|&[high, low]| digit(high) << 4 | digit(low)));
+        } else {
+            out.extend_from_slice(text);
+        }
+    }
+}
+
+/// Strings in the order in which the columns name them, so that a compressor finds like beside like.
+struct Order {
+    codes: Vec<u32>,
+    /// Code -> its place in `codes`, or NONE.
+    places: Vec<u32>,
+}
+
+impl Order {
+    fn new(count: usize) -> Order {
+        Order {
+            codes: Vec::new(),
+            places: vec![NONE; count],
+        }
+    }
+
+    fn place(&mut self, code: u32) -> u32 {
+        let place = &mut self.places[code as usize];
+        if *place == NONE {
+            *place = self.codes.len() as u32;
+            self.codes.push(code);
+        }
+        *place
+    }
+}
+
+/// Whether a string is written as the bytes that its hexadecimal digits stand for. As text, a compressor cannot make it that short.
+fn is_hash(text: &[u8]) -> bool {
+    text.len() >= 32
+        && text.len().is_multiple_of(2)
+        && text
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl Strings {
@@ -139,18 +187,32 @@ impl<'a> Input<'a> {
 
     fn strings(&mut self) -> Read<Strings> {
         let count = self.count()?;
-        let mut starts = Packer::new();
-        let mut end = 0;
+        let mut lengths = Input(self.0);
         for _ in 0..count {
-            starts.push(end as u32);
-            end += self.number()?.min(1 << 32) as usize;
-            check(end <= self.0.len() && end <= u32::MAX as usize)?;
+            self.number()?;
         }
-        starts.push(end as u32);
+        let mut starts = Packer::new();
+        let mut bytes = Vec::new();
+        for _ in 0..count {
+            starts.push(bytes.len() as u32);
+            let number = lengths.number()?;
+            let length = usize::try_from(number >> 1).map_err(|_| ImageError::Damaged)?;
+            if number & 1 == 0 {
+                bytes.extend_from_slice(self.take(length)?);
+            } else {
+                let digits = |byte: &u8| {
+                    [byte >> 4, byte & 15].map(|digit| b"0123456789abcdef"[digit as usize])
+                };
+                bytes.extend(self.take(length / 2)?.iter().flat_map(digits));
+            }
+            check(bytes.len() <= u32::MAX as usize)?;
+        }
+        starts.push(bytes.len() as u32);
+        bytes.shrink_to_fit();
         let strings = Strings {
             count,
             starts: starts.finish(),
-            bytes: self.take(end)?.to_vec(),
+            bytes,
         };
         check(is_text(&strings.bytes))?;
         let starts = (0..count).filter_map(|at| strings.bytes.get(strings.starts.get(at) as usize));
@@ -261,13 +323,46 @@ impl Document {
             push(&mut out, keys.len() as u64);
             keys.for_each(|key| push(&mut out, key.into()));
         }
-        push_strings(&mut out, base.prefixes.iter());
-        push_strings(&mut out, base.tails.iter());
-        let mut last = 0;
-        for id in 0..base.tails.count {
-            push_near(&mut out, &mut last, base.prefix_of.get(id));
+        let mut ids = Order::new(base.tails.count);
+        let mut texts = Order::new(base.texts.count);
+        let mut values = Vec::new();
+        for top in &base.groups {
+            let end = after(&self.pattern, top.slot as usize);
+            let mut from = top.first as usize;
+            let mut slot = top.slot as usize;
+            while slot < end {
+                let word = self.pattern[slot];
+                slot += 1 + usize::from(is_container(word));
+                if is_leaf(word) {
+                    let order = if kind(word) == ID {
+                        &mut ids
+                    } else {
+                        &mut texts
+                    };
+                    let mut last = 0;
+                    for at in from..from + top.rows as usize {
+                        push_near(&mut values, &mut last, order.place(base.values.get(at)));
+                    }
+                    from += top.rows as usize;
+                }
+            }
         }
-        push_strings(&mut out, base.texts.iter());
+        push_strings(&mut out, base.prefixes.iter());
+        push_strings(
+            &mut out,
+            ids.codes.iter().map(|&id| base.tails.get(id as usize)),
+        );
+        let mut last = 0;
+        for &id in &ids.codes {
+            push_near(&mut out, &mut last, base.prefix_of.get(id as usize));
+        }
+        push_strings(
+            &mut out,
+            texts
+                .codes
+                .iter()
+                .map(|&text| base.texts.get(text as usize)),
+        );
 
         push(&mut out, base.groups.len() as u64);
         for top in &base.groups {
@@ -284,22 +379,7 @@ impl Document {
         for node in 0..base.places.count() {
             push(&mut out, base.places.group(node) as u64);
         }
-        for top in &base.groups {
-            let end = after(&self.pattern, top.slot as usize);
-            let mut from = top.first as usize;
-            let mut slot = top.slot as usize;
-            while slot < end {
-                let word = self.pattern[slot];
-                slot += 1 + usize::from(is_container(word));
-                if is_leaf(word) {
-                    let mut last = 0;
-                    for at in from..from + top.rows as usize {
-                        push_near(&mut out, &mut last, base.values.get(at));
-                    }
-                    from += top.rows as usize;
-                }
-            }
-        }
+        out.extend(values);
         out
     }
 

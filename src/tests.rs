@@ -68,6 +68,8 @@ impl Maker {
             r#""ΟΔΟΣ""#,
             r#""İK""#,
             r#""true""#,
+            r#""00112233445566778899aabbccddeeff""#,
+            r#""00112233445566778899aabbccddeeF0""#,
             "null",
             "true",
             "1.0",
@@ -625,7 +627,9 @@ fn members(model: &mut Model, at: usize) -> &mut Vec<(Vec<u8>, Tree)> {
 /// Gives the ids under id keys their new names.
 fn rename(tree: &mut Tree, is_id: bool, old: &str, new: &str) {
     match tree {
-        Tree::Text(text) if is_id && text == old.as_bytes() => *text = new.into(),
+        Tree::Text(_) if is_id && text(tree).as_deref() == Some(old) => {
+            *tree = Tree::Text(new.into())
+        }
         Tree::Array(items) => items
             .iter_mut()
             .for_each(|item| rename(item, is_id, old, new)),
