@@ -256,7 +256,7 @@ impl Document {
     ///
     /// The first change that names an id, and the first call for ids or links after any change, take time in proportion to the document. So put changes that belong together into one [`Change`].
     ///
-    /// A change that is refused leaves nothing. What another one brought stays in memory after [`Document::revert`], which can make it again. The JSON and the image of the document are without it.
+    /// A change that is refused leaves nothing in the document. What another one brought stays in memory after [`Document::revert`], which can make it again. The JSON and the image of the document are without it.
     pub fn apply(&mut self, change: Change) -> Result<Undo, EditError> {
         let mut undo = Undo {
             identity: self.identity.number(),
