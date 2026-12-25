@@ -5,17 +5,19 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::block::escape_stop;
 use crate::build::{Keys, Role};
 use crate::change::Revision;
-use crate::column::Column;
+use crate::column::{Bits, Column};
 use crate::find::Lowered;
 use crate::intern::Table;
 use crate::links::Index;
 use crate::schema;
+use crate::value::{Node, NodeId};
 use crate::write::{JsonForm, key_order};
 
 // The kinds of a cell. The first three are leaves: strings and ids by their code, and the text of a number, true or false.
@@ -178,7 +180,7 @@ impl Places {
     }
 
     /// The places in `members` of the nodes of a group.
-    pub fn range(&self, group: usize) -> std::ops::Range<usize> {
+    pub fn range(&self, group: usize) -> Range<usize> {
         self.starts[group] as usize..self.starts[group + 1] as usize
     }
 }
@@ -411,6 +413,92 @@ impl Document {
         has("type") && !has("@graph")
     }
 
+    /// The number of nodes.
+    pub fn len(&self) -> usize {
+        self.node_count as usize - self.removed.len()
+    }
+
+    /// Whether there is no node.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// All nodes in the order of `@graph`.
+    pub fn nodes(&self) -> impl ExactSizeIterator<Item = Node<'_>> {
+        (0..self.len()).map(|position| self.node_at(position))
+    }
+
+    /// The node with a number, or None if it was removed.
+    pub fn node(&self, at: NodeId) -> Option<Node<'_>> {
+        self.top(at.0)?;
+        Some(Node::new(self, at.0))
+    }
+
+    /// The place of a node in `@graph`, from 0 on. It becomes smaller when a node before it is removed.
+    pub fn position(&self, at: NodeId) -> Option<usize> {
+        self.top(at.0)?;
+        Some(at.0 as usize - self.removed.partition_point(|&removed| removed < at.0))
+    }
+
+    /// The node at a place in `@graph`.
+    pub fn nth(&self, position: usize) -> Option<Node<'_>> {
+        (position < self.len()).then(|| self.node_at(position))
+    }
+
+    fn node_at(&self, position: usize) -> Node<'_> {
+        // Before the removed node at the place n of the list, there are n fewer nodes than its number says.
+        let (mut low, mut high) = (0, self.removed.len());
+        while low < high {
+            let middle = (low + high) / 2;
+            if self.removed[middle] as usize - middle <= position {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        Node::new(self, (position + low) as u32)
+    }
+
+    /// All nodes of a class or of a class that inherits from it, in the order of `@graph`.
+    ///
+    /// ```
+    /// # let json = br#"{"@graph": [{"type": "software_File"}, {"type": "Person"}]}"#;
+    /// # let document = spdx3_rs::Document::from_slice(json)?;
+    /// assert_eq!(document.of_class("Agent").count(), 1);
+    /// assert_eq!(document.of_class("Element").count(), 2);
+    /// # Ok::<(), spdx3_rs::ReadError>(())
+    /// ```
+    pub fn of_class<'a>(&'a self, class: &str) -> impl Iterator<Item = Node<'a>> + use<'a> {
+        let mut found = Bits::new(self.node_count as usize);
+        let places = &self.base.places;
+        // All nodes of a group have equal types.
+        for (group, &top) in self.base.groups.iter().enumerate() {
+            if self.is_of(top, class) {
+                let members = places.range(group);
+                members.for_each(|at| found.set(places.members.get(at) as usize));
+            }
+        }
+        self.set_edited(&mut found, |top| self.is_of(top, class));
+        let found = found.list().into_iter();
+        found.map(|number| Node::new(self, number))
+    }
+
+    /// Sets the bits of the edited nodes as `is_hit` says, and unsets those of the removed ones.
+    pub(crate) fn set_edited(&self, bits: &mut Bits, is_hit: impl Fn(Spot) -> bool) {
+        for &node in self.edited.keys() {
+            bits.unset(node as usize);
+            if self.top(node).is_some_and(&is_hit) {
+                bits.set(node as usize);
+            }
+        }
+    }
+
+    pub(crate) fn is_of(&self, top: Spot, class: &str) -> bool {
+        self.types(top)
+            .filter_map(|word| std::str::from_utf8(self.parts(word).0).ok())
+            .any(|name| schema::is_subclass(name, class))
+    }
+
     /// The object of a node, or None after its removal.
     pub(crate) fn top(&self, node: u32) -> Option<Spot> {
         match self.edited.get(&node) {
@@ -440,6 +528,27 @@ impl Document {
         } else {
             word
         }
+    }
+
+    /// The cells of the pattern of a group, without the numbers of cells of its objects and arrays.
+    pub(crate) fn group_cells(&self, group: &Spot) -> impl Iterator<Item = u32> {
+        let mut slot = group.slot as usize;
+        let end = after(&self.pattern, slot);
+        std::iter::from_fn(move || {
+            let word = *self.pattern[..end].get(slot)?;
+            slot += 1 + usize::from(is_container(word));
+            Some(word)
+        })
+    }
+
+    /// The columns of a group: the kind of the strings, and their places in `Base::values`.
+    pub(crate) fn columns(&self, group: &Spot) -> impl Iterator<Item = (u32, Range<usize>)> {
+        let Spot { first, rows, .. } = *group;
+        let leaves = self.group_cells(group).filter(|&word| is_leaf(word));
+        leaves.map(move |word| {
+            let start = first as usize + payload(word) * rows as usize;
+            (kind(word), start..start + rows as usize)
+        })
     }
 
     /// The code that an id in the cells has now.

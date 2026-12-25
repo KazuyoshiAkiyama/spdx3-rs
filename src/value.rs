@@ -8,7 +8,6 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
-use crate::column::Bits;
 use crate::links::{Link, LinkKey, Target};
 use crate::schema;
 use crate::store::*;
@@ -190,92 +189,6 @@ pub enum Value<'a> {
 }
 
 impl Document {
-    /// The number of nodes.
-    pub fn len(&self) -> usize {
-        self.node_count as usize - self.removed.len()
-    }
-
-    /// Whether there is no node.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// All nodes in the order of `@graph`.
-    pub fn nodes(&self) -> impl ExactSizeIterator<Item = Node<'_>> {
-        (0..self.len()).map(|position| self.at(position))
-    }
-
-    /// The node with a number, or None if it was removed.
-    pub fn node(&self, at: NodeId) -> Option<Node<'_>> {
-        self.top(at.0)?;
-        Some(Node::new(self, at.0))
-    }
-
-    /// The place of a node in `@graph`, from 0 on. It becomes smaller when a node before it is removed.
-    pub fn position(&self, at: NodeId) -> Option<usize> {
-        self.top(at.0)?;
-        Some(at.0 as usize - self.removed.partition_point(|&removed| removed < at.0))
-    }
-
-    /// The node at a place in `@graph`.
-    pub fn nth(&self, position: usize) -> Option<Node<'_>> {
-        (position < self.len()).then(|| self.at(position))
-    }
-
-    fn at(&self, position: usize) -> Node<'_> {
-        // Before the removed node at the place n of the list, there are n fewer nodes than its number says.
-        let (mut low, mut high) = (0, self.removed.len());
-        while low < high {
-            let middle = (low + high) / 2;
-            if self.removed[middle] as usize - middle <= position {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
-        }
-        Node::new(self, (position + low) as u32)
-    }
-
-    /// All nodes of a class or of a class that inherits from it, in the order of `@graph`.
-    ///
-    /// ```
-    /// # let json = br#"{"@graph": [{"type": "software_File"}, {"type": "Person"}]}"#;
-    /// # let document = spdx3_rs::Document::from_slice(json)?;
-    /// assert_eq!(document.of_class("Agent").count(), 1);
-    /// assert_eq!(document.of_class("Element").count(), 2);
-    /// # Ok::<(), spdx3_rs::ReadError>(())
-    /// ```
-    pub fn of_class<'a>(&'a self, class: &str) -> impl Iterator<Item = Node<'a>> + use<'a> {
-        let mut found = Bits::new(self.node_count as usize);
-        let places = &self.base.places;
-        // All nodes of a group have equal types.
-        for (group, &top) in self.base.groups.iter().enumerate() {
-            if self.is_of(top, class) {
-                let members = places.range(group);
-                members.for_each(|at| found.set(places.members.get(at) as usize));
-            }
-        }
-        self.set_edited(&mut found, |top| self.is_of(top, class));
-        let found = found.list().into_iter();
-        found.map(|number| Node::new(self, number))
-    }
-
-    /// Sets the bits of the edited nodes as `is_hit` says, and unsets those of the removed ones.
-    pub(crate) fn set_edited(&self, bits: &mut Bits, is_hit: impl Fn(Spot) -> bool) {
-        for &node in self.edited.keys() {
-            bits.unset(node as usize);
-            if self.top(node).is_some_and(&is_hit) {
-                bits.set(node as usize);
-            }
-        }
-    }
-
-    fn is_of(&self, top: Spot, class: &str) -> bool {
-        self.types(top)
-            .filter_map(|word| std::str::from_utf8(self.parts(word).0).ok())
-            .any(|name| schema::is_subclass(name, class))
-    }
-
     /// The number of a property name, or None if the document never had it.
     pub fn key(&self, name: &str) -> Option<Key> {
         self.keys.find(name).map(Key)

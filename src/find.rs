@@ -275,20 +275,13 @@ impl Document {
         let mut found = Bits::new(self.node_count as usize);
         let (texts, ids) = (hits.texts.summary(), hits.ids.summary());
         for (group, top) in base.groups.iter().enumerate() {
-            let end = after(&self.pattern, top.slot as usize);
-            let mut slot = top.slot as usize;
-            while slot < end {
-                let word = self.pattern[slot];
-                slot += 1 + usize::from(is_container(word));
-                if is_leaf(word) {
-                    let (bits, summary) = match kind(word) {
-                        ID => (&hits.ids, &ids),
-                        _ => (&hits.texts, &texts),
-                    };
-                    let from = top.first as usize + payload(word) * top.rows as usize;
-                    let members = base.places.range(group);
-                    self.column_hits(from, members, bits, summary, &mut found);
-                }
+            for (kind, places) in self.columns(top) {
+                let (bits, summary) = match kind {
+                    ID => (&hits.ids, &ids),
+                    _ => (&hits.texts, &texts),
+                };
+                let members = base.places.range(group);
+                self.column_hits(places.start, members, bits, summary, &mut found);
             }
         }
         self.set_edited(&mut found, |top| {

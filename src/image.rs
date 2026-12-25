@@ -7,7 +7,7 @@ use std::fmt;
 use std::sync::OnceLock;
 
 use crate::build::{Keys, keys_of};
-use crate::column::{Bits, Column, Packer, unfold};
+use crate::column::{Bits, Column, Packer, fold, unfold};
 use crate::limits::{DEPTH, NODES, STRINGS, TEXT_BYTES, VALUES};
 use crate::number::is_number;
 use crate::schema_table::REFERENCE_KEYS;
@@ -66,7 +66,7 @@ fn push(out: &mut Vec<u8>, mut number: u64) {
 /// The difference to the number before, so that near numbers are short.
 fn push_near(out: &mut Vec<u8>, last: &mut u32, number: u32) {
     let distance = i64::from(number) - i64::from(std::mem::replace(last, number));
-    push(out, (distance << 1 ^ distance >> 63) as u64);
+    push(out, fold(distance));
 }
 
 fn push_strings<'a>(out: &mut Vec<u8>, strings: impl ExactSizeIterator<Item = &'a [u8]> + Clone) {
@@ -333,23 +333,11 @@ impl Document {
         let mut texts = Order::new(base.texts.count);
         let mut values = Vec::new();
         for top in &base.groups {
-            let end = after(&self.pattern, top.slot as usize);
-            let mut from = top.first as usize;
-            let mut slot = top.slot as usize;
-            while slot < end {
-                let word = self.pattern[slot];
-                slot += 1 + usize::from(is_container(word));
-                if is_leaf(word) {
-                    let order = if kind(word) == ID {
-                        &mut ids
-                    } else {
-                        &mut texts
-                    };
-                    let mut last = 0;
-                    for at in from..from + top.rows as usize {
-                        push_near(&mut values, &mut last, order.place(base.values.get(at)));
-                    }
-                    from += top.rows as usize;
+            for (kind, places) in self.columns(top) {
+                let order = if kind == ID { &mut ids } else { &mut texts };
+                let mut last = 0;
+                for at in places {
+                    push_near(&mut values, &mut last, order.place(base.values.get(at)));
                 }
             }
         }
@@ -372,13 +360,9 @@ impl Document {
 
         push(&mut out, base.groups.len() as u64);
         for top in &base.groups {
-            let mut slot = top.slot as usize;
-            let end = after(&self.pattern, slot);
-            while slot < end {
-                let word = self.pattern[slot];
+            for word in self.group_cells(top) {
                 let rest = if is_leaf(word) { 0 } else { payload(word) };
                 push(&mut out, (rest as u64) << 3 | u64::from(kind(word)));
-                slot += 1 + usize::from(is_container(word));
             }
         }
         push(&mut out, base.places.count() as u64);

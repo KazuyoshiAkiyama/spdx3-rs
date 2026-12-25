@@ -243,8 +243,8 @@ impl Consumer for ValueReader<'_> {
     }
 }
 
-/// What to put back into a map: the value it had, or None for no entry.
-fn exchange(map: &mut BTreeMap<u32, u32>, key: u32, value: Option<u32>) -> Option<u32> {
+/// Puts a value into a map, or takes one away with None. Gives what was there.
+fn put(map: &mut BTreeMap<u32, u32>, key: u32, value: Option<u32>) -> Option<u32> {
     match value {
         Some(value) => map.insert(key, value),
         None => map.remove(&key),
@@ -272,7 +272,7 @@ impl Document {
             if let Err(error) = self.operate(change, &mut undo) {
                 self.exchange(&mut undo);
                 self.cut(before);
-                self.enter(undo.to);
+                self.enter_state(undo.to);
                 return Err(match error {
                     Refusal::Json(error) => EditError::Json { operation, error },
                     Refusal::NoNode(at) => EditError::NoNode { operation, at },
@@ -281,7 +281,7 @@ impl Document {
                 });
             }
         }
-        self.enter(undo.from);
+        self.enter_state(undo.from);
         Ok(undo)
     }
 
@@ -294,7 +294,7 @@ impl Document {
         }
         self.exchange(undo);
         std::mem::swap(&mut undo.from, &mut undo.to);
-        self.enter(undo.from);
+        self.enter_state(undo.from);
         Ok(())
     }
 
@@ -343,15 +343,15 @@ impl Document {
 
     fn exchange(&mut self, undo: &mut Undo) {
         for (&node, state) in &mut undo.edited {
-            *state = exchange(&mut self.edited, node, *state);
+            *state = put(&mut self.edited, node, *state);
         }
         for (&id, state) in &mut undo.renamed {
-            *state = exchange(&mut self.renamed, id, *state);
+            *state = put(&mut self.renamed, id, *state);
         }
         std::mem::swap(&mut self.root, &mut undo.root);
     }
 
-    fn enter(&mut self, revision: Revision) {
+    fn enter_state(&mut self, revision: Revision) {
         self.revision = revision;
         self.index.take();
         let removed = self.edited.iter().filter(|&(_, &slot)| slot == NONE);
@@ -423,7 +423,7 @@ impl Document {
         if self.root.is_none() && !self.can_be_root(Spot::own(slot)) {
             return Err(Refusal::NoGraph);
         }
-        let before = exchange(&mut self.edited, at.0, Some(slot));
+        let before = put(&mut self.edited, at.0, Some(slot));
         undo.edited.entry(at.0).or_insert(before);
         Ok(())
     }
@@ -432,7 +432,7 @@ impl Document {
         let Some(old) = self.id_of(top) else {
             let value = self.value_of("spdxId", &crate::json_string(id), 1)?;
             let slot = self.with_member(top, "spdxId", Some(value))?;
-            let before = exchange(&mut self.edited, at.0, Some(slot));
+            let before = put(&mut self.edited, at.0, Some(slot));
             undo.edited.entry(at.0).or_insert(before);
             return Ok(());
         };

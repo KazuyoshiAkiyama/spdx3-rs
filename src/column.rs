@@ -189,10 +189,7 @@ impl Entries {
     #[inline(always)]
     pub fn add(&mut self, id: u32, node: u32, code: u32) {
         let distance = match std::mem::replace(&mut self.last[id as usize], node) {
-            NOTHING => {
-                let distance = i64::from(node) - i64::from(id);
-                (distance << 1 ^ distance >> 63) as u64
-            }
+            NOTHING => fold(i64::from(node) - i64::from(id)),
             last => u64::from(node - last),
         };
         let mut value = distance << self.code_bits | u64::from(code);
@@ -262,7 +259,12 @@ impl Links {
     }
 }
 
-/// The signed number that `n << 1 ^ n >> 63` stands for.
+/// A signed number as one that is small if the distance from 0 is.
+pub fn fold(number: i64) -> u64 {
+    (number << 1 ^ number >> 63) as u64
+}
+
+/// The number that `fold` was given.
 pub fn unfold(value: u64) -> i64 {
     (value >> 1) as i64 ^ -((value & 1) as i64)
 }
