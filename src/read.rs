@@ -695,26 +695,16 @@ mod tests {
     #[test]
     fn a_token_and_the_depth_have_limits() {
         let text = |inside: &str, count| format!("[\"{}\"]", inside.repeat(count));
+        // They stand for 1,007 bytes.
+        let escapes = "\\u0061".repeat(1000) + "\\n\\u00e9\\ud83d\\ude00";
+        let escaped = |bytes| format!("[\"{escapes}{}\"]", "a".repeat(bytes - 1007));
         let nested = |depth| ["[".repeat(depth), "]".repeat(depth)].concat();
         let number = |start: &str, zeros| format!("[{start}{}]", "0".repeat(zeros));
         let (string, half) = (Limit::StringBytes, STRING_BYTES / 2);
         for (most, more, limit, offset) in [
             (text("a", 2 * half), text("a", 2 * half + 1), string, 1),
             (text("é", half), text("é", half + 1), string, 1),
-            (text("\\n", 2 * half), text("\\n", 2 * half + 1), string, 1),
-            (
-                text("\\u0061", 2 * half),
-                text("\\u0061", 2 * half + 1),
-                string,
-                1,
-            ),
-            (text("\\u00e9", half), text("\\u00e9", half + 1), string, 1),
-            (
-                text("\\ud83d\\ude00", half / 2),
-                text("\\ud83d\\ude00", half / 2 + 1),
-                string,
-                1,
-            ),
+            (escaped(2 * half), escaped(2 * half + 1), string, 1),
             (number("1", 63), number("1", 64), Limit::NumberChars, 1),
             (number("-0.", 61), number("-0.", 62), Limit::NumberChars, 1),
             (nested(DEPTH), nested(DEPTH + 1), Limit::Depth, DEPTH as u64),

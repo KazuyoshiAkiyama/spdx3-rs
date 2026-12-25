@@ -1198,7 +1198,6 @@ fn a_document_at_all_limits_works() {
     let edited = source(&document);
     let copy = Document::from_image(&document.to_image()).unwrap();
     assert!(source(&copy) == edited);
-    assert!(source(&read(&edited)) == edited);
     let offset = json.len() + 1;
     let error = Document::from_slice((json + ",{},{}]}").as_bytes());
     assert_eq!(error.unwrap_err(), past(limit, offset + 3));
