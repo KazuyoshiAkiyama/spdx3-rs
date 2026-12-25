@@ -10,3 +10,7 @@ description = "Reads, searches, edits and writes SPDX 3 documents (early stage, 
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/KazuyoshiAkiyama/spdx3-rs"
 publish = false
+include = ["src/**", "LICENSES/**", "README.md", "REUSE.toml"]
+
+[workspace]
+members = ["xtask"]

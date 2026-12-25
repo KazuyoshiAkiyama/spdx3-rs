@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Kazuyoshi Akiyama
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Core library for SPDX 3 documents. The public API so far is [`json_string`].
+//! Core library for SPDX 3 documents. The public API so far is [`schema`] and [`json_string`].
 
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
@@ -14,6 +14,9 @@ mod block;
 mod intern;
 mod number;
 mod read;
+pub mod schema;
+#[rustfmt::skip]
+mod schema_table;
 mod write;
 
 pub use write::json_string;
