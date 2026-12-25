@@ -4,6 +4,7 @@
 //! The limits of a document, far above what SBOMs need.
 //!
 //! What is past one of them is refused: a text and a [`Change`](crate::Change) with an error that names the [`Limit`](crate::Limit), an image with [`ImageError::Damaged`](crate::ImageError::Damaged).
+//! In a change, the document stays within them after each operation, not only at the end.
 //! Lengths in bytes are those of the UTF-8 text after its escapes are resolved.
 
 use crate::column::MAX;
@@ -14,7 +15,7 @@ pub const DEPTH: usize = 64;
 /// Bytes of one string.
 pub const STRING_BYTES: usize = 4 << 20;
 
-/// Bytes of the id of one object, which is the string that is the value of its `spdxId` or `@id`. A string that refers to an id has only the limit of [`STRING_BYTES`].
+/// Bytes of the id of one object, which is the string that is the value of its `spdxId` or `@id`. A string that refers to an id has only the limit of [`STRING_BYTES`]. What a change inserts there as an item has this limit too.
 pub const ID_BYTES: usize = 32 << 10;
 
 /// Bytes of the name of one property.
