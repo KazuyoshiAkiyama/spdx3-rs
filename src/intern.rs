@@ -7,14 +7,12 @@ use std::hash::{DefaultHasher, Hasher};
 
 use crate::read::{Limit, ReadError};
 
-/// The number of a string has 29 bits in a cell of the document.
 const MAX_STRINGS: usize = 0x1fff_ffff;
-/// Offsets have 32 bits.
 const MAX_BYTES: usize = u32::MAX as usize;
 
 /// Distinct pairs of a string and a word beside it. Their codes count up from 0 in the order of the first use.
 pub struct Interner {
-    /// SipHash that has read the seed.
+    /// Has read the seed.
     seeded: DefaultHasher,
     bytes: Vec<u8>,
     /// Where each string starts in `bytes`, and where the last one ends.

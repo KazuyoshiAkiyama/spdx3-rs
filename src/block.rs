@@ -213,7 +213,7 @@ mod tests {
     use super::*;
     use crate::random::Random;
 
-    /// Mostly bytes that a scan looks for, so that hits are dense.
+    /// Many bytes that a scan looks for, and their neighbours.
     fn text(random: &mut Random, length: usize) -> Vec<u8> {
         const BYTES: &[u8] = b"\"\\\x00\x1f !aAbBzZ@`[{\x7f\x80\xed\xff";
         (0..length)
@@ -301,7 +301,7 @@ mod tests {
                 |length| -> Vec<u8> { (0..length).map(|_| b"aAbB\xe9"[random.below(5)]).collect() };
             let bytes = some(200);
             let mut needle = some(1 + usize::from(bytes[0]) % 7);
-            // Past LONG_NEEDLE a random needle never fits, so half of the needles are cut out of the text.
+            // Random needles are short and a long one would never fit, so half are cut out of the text.
             if random.below(2) == 0 {
                 let from = random.below(100);
                 needle = bytes[from..from + 1 + random.below(100)].to_vec();
@@ -319,7 +319,7 @@ mod tests {
         assert_eq!(find_text(b"", 0, b"a"), None);
     }
 
-    /// Comparing 32 kB at each of 4 million places would take minutes.
+    /// Comparing 16 kB at each of 4 million places would take minutes.
     #[test]
     fn a_long_needle_that_almost_fits_takes_no_longer() {
         let bytes = vec![b'a'; 4 << 20];

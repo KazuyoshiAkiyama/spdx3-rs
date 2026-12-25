@@ -21,7 +21,7 @@ pub struct Writer {
     /// The caller may take the bytes at any time.
     pub out: Vec<u8>,
     form: JsonForm,
-    /// Spaces for each level. With 0 the text has no white space.
+    /// Spaces for each level. With 0 the text has no white space. With more, deep nesting can make it 2,000 times as long as the input.
     indent: u8,
     depth: usize,
     /// What stands before the next value or key.
@@ -101,7 +101,7 @@ impl Writer {
     }
 }
 
-/// `text` as a JSON string with its quotes, for a place where JSON is expected.
+/// `text` as a JSON string with its quotes.
 ///
 /// ```
 /// assert_eq!(spdx3_rs::json_string("a \"b\"\n"), r#""a \"b\"\n""#);

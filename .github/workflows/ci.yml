@@ -48,7 +48,7 @@ jobs:
         features: ["", "-C target-feature=+simd128"]
     env:
       RUSTFLAGS: ${{ matrix.features }}
-      # Without the option, calls of Node.js 22 into WASI end the process after the memory of a program has grown.
+      # Without the option, one of three runs with simd128 ended without a result on Node.js 22.
       CARGO_TARGET_WASM32_WASIP1_RUNNER: node --no-turbo-fast-api-calls tests/wasi.mjs
     steps:
       - uses: actions/checkout@v7

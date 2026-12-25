@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 // Writes tests/stringify.txt: JSON texts, and what JavaScript makes of them. Run it with `node tests/stringify.mjs`.
-// An empty line ends each case. A case is the input, and if JSON.parse accepts it, the output of JSON.stringify without and with an indent.
+// An empty line separates the cases. A case is the input, and if JSON.parse accepts it, the output of JSON.stringify without and with an indent.
 
 import { writeFileSync } from 'node:fs';
 

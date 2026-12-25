@@ -39,7 +39,7 @@ pub enum Event<'a> {
     EndArray,
     Key(&'a [u8]),
     Text(&'a [u8]),
-    /// The digits of the input.
+    /// The text of the number in the input.
     Number(&'a str),
     Bool(bool),
     Null,
@@ -75,7 +75,7 @@ enum Next {
     End,
 }
 
-/// What is known about the bytes of a token that is not whole yet.
+/// What the scan of the present token found.
 struct Token {
     /// The last byte is a backslash that waits for the character after it.
     in_escape: bool,
@@ -95,8 +95,8 @@ const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
 pub struct Parser {
     /// The bytes of the pieces before the present one.
     before: u64,
-    /// How many bytes of a byte order mark came. All 3 also stand for an input without one.
-    mark: usize,
+    /// The bytes of a byte order mark that may still come.
+    mark: &'static [u8],
     next: Next,
     open: Vec<Container>,
     /// The start of a token that the last piece cut.
@@ -110,7 +110,7 @@ impl Parser {
     pub fn new() -> Parser {
         Parser {
             before: 0,
-            mark: 0,
+            mark: BYTE_ORDER_MARK,
             next: Next::Value,
             open: Vec::new(),
             pending: Vec::new(),
@@ -125,14 +125,14 @@ impl Parser {
             return Ok(());
         }
         let mut at = 0;
-        while self.mark < BYTE_ORDER_MARK.len() {
+        while let Some((&expected, rest)) = self.mark.split_first() {
             match piece.get(at) {
                 None => break,
-                Some(&byte) if byte == BYTE_ORDER_MARK[self.mark] => {
-                    self.mark += 1;
+                Some(&byte) if byte == expected => {
+                    self.mark = rest;
                     at += 1;
                 }
-                Some(_) if self.mark == 0 => self.mark = BYTE_ORDER_MARK.len(),
+                Some(_) if self.mark == BYTE_ORDER_MARK => self.mark = &[],
                 Some(_) => return Err(ReadError::Syntax { offset: 0 }),
             }
         }
@@ -566,11 +566,10 @@ mod tests {
         let offset = MAX_DEPTH as u64;
         let too_deep = Err(ReadError::TooDeep { offset });
         assert_eq!(read_whole(nested(MAX_DEPTH + 1).as_bytes()), too_deep);
-        // Without a stack of its own the parser would end the process here.
         assert_eq!(read_whole("[".repeat(4 << 20).as_bytes()), too_deep);
     }
 
-    /// If a piece made the parser look at the token from its start again, each of these would take many minutes.
+    /// Rescanning a long token for each piece would take many minutes.
     #[test]
     fn a_long_token_in_small_pieces_takes_time_in_proportion_to_its_length() {
         struct Length(usize);
