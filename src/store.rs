@@ -685,13 +685,6 @@ pub struct Children<'a> {
 }
 
 impl Children<'_> {
-    /// Only the member under a key.
-    pub fn only(mut self, key: u32) -> Self {
-        self.rest = self.find(|&(other, _)| other == key).into_iter().collect();
-        self.left = 0;
-        self
-    }
-
     /// In the order of JavaScript, where keys that are array indexes come first.
     pub fn sorted(mut self) -> Self {
         let keys = &self.document.keys;

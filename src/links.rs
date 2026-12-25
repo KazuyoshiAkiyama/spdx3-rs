@@ -3,6 +3,8 @@
 
 //! The links between nodes, and the way from an id to its nodes.
 
+use std::sync::OnceLock;
+
 use crate::build::Role;
 use crate::column::Links;
 use crate::intern::Table;
@@ -57,28 +59,34 @@ impl LinkKey {
     }
 }
 
-/// What would take a walk over all nodes to answer. Made again when it is needed after an edit.
-pub struct Index {
-    /// Id -> the nodes that have it.
-    owners: Links,
-    /// Id -> the nodes that refer to it, with a place in `link_keys`.
-    referrers: Links,
+/// Which strings of a node are ids. The nodes of a group share it.
+#[derive(Default)]
+struct Plan {
+    /// The column of the own id, or for an edited node the id itself.
+    own: Option<u32>,
+    /// The same of each reference, and the place of its key in `Plans::link_keys`.
+    references: Vec<[u32; 2]>,
+}
+
+struct Plans {
+    groups: Vec<Plan>,
+    /// By the number of the node, ascending.
+    edited: Vec<(u32, Plan)>,
     /// The codes of the link keys in use.
     link_keys: Vec<u32>,
 }
 
-/// Which strings of a group are ids of nodes.
-#[derive(Default)]
-struct Plan {
-    /// The column of the own id.
-    own: Option<u32>,
-    /// The column of each reference, and the place of its key in `Index::link_keys`.
-    references: Vec<[u32; 2]>,
+/// What would take a walk over all nodes to answer. Made again when it is needed after an edit.
+pub struct Index {
+    plans: Plans,
+    /// Id -> the nodes that have it.
+    owners: Links,
+    /// Id -> the nodes that refer to it, with a place in `link_keys`. Made when it is first asked for.
+    referrers: OnceLock<Links>,
 }
 
-impl Index {
-    fn new(document: &Document) -> Index {
-        let base = &document.base;
+impl Plans {
+    fn new(document: &Document) -> Plans {
         let mut place_of = vec![NONE; document.keys.len() + 2];
         let mut link_keys = Vec::new();
         let mut plan = |top: Spot, column: &dyn Fn(Spot) -> u32| {
@@ -97,69 +105,71 @@ impl Index {
                 references,
             }
         };
-        let groups: Vec<_> = base
-            .groups
-            .iter()
-            .map(|&top| {
-                plan(top, &|id| {
-                    payload(document.pattern[id.slot as usize]) as u32
-                })
-            })
-            .collect();
-        // For an edited node, the ids themselves.
-        let edited: Vec<_> = document
-            .edited
-            .keys()
-            .map(|&node| {
-                let top = document.top(node);
-                let plan = top.map(|top| plan(top, &|id| payload(document.word(id)) as u32));
-                (node, plan.unwrap_or_default())
-            })
-            .collect();
+        let column = |id: Spot| payload(document.pattern[id.slot as usize]) as u32;
+        let groups = document.base.groups.iter();
+        let groups = groups.map(|&top| plan(top, &column)).collect();
+        let id = |id| payload(document.word(id)) as u32;
+        let edited = document.edited.keys().map(|&node| {
+            let plan = document.top(node).map(|top| plan(top, &id));
+            (node, plan.unwrap_or_default())
+        });
+        Plans {
+            edited: edited.collect(),
+            groups,
+            link_keys,
+        }
+    }
 
-        // The nodes with their plans, and as in a `Spot` where the row starts and how long a column is.
-        let (groups, edited) = (&groups, &edited);
-        let nodes = &|| {
-            let mut next: Vec<_> = base.groups.iter().map(|group| group.first).collect();
-            let mut edited = edited.iter().peekable();
-            (0..document.node_count).filter_map(move |node| {
-                let mut found = None;
-                if (node as usize) < base.places.count() {
-                    let group = base.places.group(node as usize);
-                    found = Some((node, &groups[group], next[group], base.groups[group].rows));
-                    next[group] += 1;
-                }
-                match edited.next_if(|(edited, _)| *edited == node) {
-                    Some((_, plan)) => Some((node, plan, 0, 0)),
-                    None => found,
-                }
-            })
-        };
-        let id = |column: u32, row: u32, rows: u32| {
-            document.current(match rows {
-                0 => column,
-                _ => base.values.get((row + column * rows) as usize),
-            })
-        };
-        let owners = Links::new(document.id_count(), 0, |to| {
-            for (node, plan, row, rows) in nodes() {
-                if let Some(column) = plan.own {
-                    to.add(id(column, row, rows), node, 0);
+    /// The nodes with their plans, and with the place of the row and the length of a column as in a `Spot`.
+    fn nodes(&self, document: &Document) -> impl Iterator<Item = (u32, &Plan, u32, u32)> {
+        let base = &document.base;
+        let mut next: Vec<_> = base.groups.iter().map(|group| group.first).collect();
+        let mut edited = self.edited.iter().peekable();
+        (0..document.node_count).filter_map(move |node| {
+            let mut found = None;
+            if (node as usize) < base.places.count() {
+                let group = base.places.group(node as usize);
+                found = Some((
+                    node,
+                    &self.groups[group],
+                    next[group],
+                    base.groups[group].rows,
+                ));
+                next[group] += 1;
+            }
+            match edited.next_if(|(edited, _)| *edited == node) {
+                Some((_, plan)) => Some((node, plan, 0, 0)),
+                None => found,
+            }
+        })
+    }
+
+    fn referrers(&self, document: &Document) -> Links {
+        let code_bits = u32::BITS - (self.link_keys.len() as u32).leading_zeros();
+        Links::new(document.id_count(), code_bits, |to| {
+            for (node, plan, row, rows) in self.nodes(document) {
+                for &[column, link] in &plan.references {
+                    to.add(document.id_at(column, row, rows), node, link);
                 }
             }
-        });
-        let code_bits = u32::BITS - (link_keys.len() as u32).leading_zeros();
-        let referrers = Links::new(document.id_count(), code_bits, |to| {
-            for (node, plan, row, rows) in nodes() {
-                for &[column, link] in &plan.references {
-                    to.add(id(column, row, rows), node, link);
+        })
+    }
+}
+
+impl Index {
+    fn new(document: &Document) -> Index {
+        let plans = Plans::new(document);
+        let owners = Links::new(document.id_count(), 0, |to| {
+            for (node, plan, row, rows) in plans.nodes(document) {
+                if let Some(column) = plan.own {
+                    to.add(document.id_at(column, row, rows), node, 0);
                 }
             }
         });
         Index {
+            plans,
             owners,
-            referrers,
-            link_keys,
+            referrers: OnceLock::new(),
         }
     }
 }
@@ -212,22 +222,38 @@ impl Document {
             .any(|class| self.parts(class).0.ends_with("Relationship"))
     }
 
-    /// The links from a node, or only those from its property `only`.
-    pub(crate) fn links_of(&self, node: u32, only: Option<Key>) -> impl Iterator<Item = Link<'_>> {
-        let mut found = Vec::new();
+    /// The id of a column of a `Plan`.
+    #[inline(always)]
+    fn id_at(&self, column: u32, row: u32, rows: u32) -> u32 {
+        self.current(match rows {
+            0 => column,
+            _ => self.base.values.get((row + column * rows) as usize),
+        })
+    }
+
+    /// The links from a node, or only those with the key `only`.
+    pub(crate) fn links_of(
+        &self,
+        node: u32,
+        only: Option<LinkKey>,
+    ) -> impl Iterator<Item = Link<'_>> {
+        let plans = &self.index().plans;
         let from = Node::new(self, node);
-        let mut members = self.children(from.top());
-        if let Some(key) = only {
-            members = members.only(key.0);
-        }
-        let is_relationship = self.is_relationship(from.top());
-        self.each_reference(members, is_relationship, &mut |link, id| {
-            found.push((link, payload(self.word(id)) as u32));
-        });
-        found.into_iter().map(move |(link, id)| Link {
-            key: LinkKey::of(link),
-            from,
-            to: self.target(self.current(id)),
+        let top = from.top();
+        let plan = match top.rows {
+            0 => {
+                let at = plans.edited.partition_point(|&(edited, _)| edited < node);
+                &plans.edited[at].1
+            }
+            _ => &plans.groups[self.base.places.group(node as usize)],
+        };
+        plan.references.iter().filter_map(move |&[column, link]| {
+            let key = LinkKey::of(plans.link_keys[link as usize]);
+            only.is_none_or(|only| only == key).then(|| Link {
+                key,
+                from,
+                to: self.target(self.id_at(column, top.first, top.rows)),
+            })
         })
     }
 
@@ -240,8 +266,9 @@ impl Document {
             .map(|id| self.current(payload(self.word(id)) as u32))
             .filter(|&id| self.owners(id).next() == Some(node));
         id.into_iter().flat_map(move |id| {
-            index.referrers.get(id).map(move |(from, link)| Link {
-                key: LinkKey::of(index.link_keys[link as usize]),
+            let referrers = index.referrers.get_or_init(|| index.plans.referrers(self));
+            referrers.get(id).map(move |(from, link)| Link {
+                key: LinkKey::of(index.plans.link_keys[link as usize]),
                 from: Node::new(self, from),
                 to: Target::Node(to),
             })

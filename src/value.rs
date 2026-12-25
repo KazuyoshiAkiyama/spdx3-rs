@@ -366,20 +366,17 @@ impl<'a> Relationship<'a> {
 
     /// What its `from` names.
     pub fn from(self) -> impl Iterator<Item = Target<'a>> {
-        self.ends("from", LinkKey::From)
+        self.ends(LinkKey::From)
     }
 
     /// What its `to` names.
     pub fn to(self) -> impl Iterator<Item = Target<'a>> {
-        self.ends("to", LinkKey::To)
+        self.ends(LinkKey::To)
     }
 
-    fn ends(self, name: &str, key: LinkKey) -> impl Iterator<Item = Target<'a>> + use<'a> {
+    fn ends(self, key: LinkKey) -> impl Iterator<Item = Target<'a>> {
         let Node { document, number } = self.0;
-        let name = document.key(name).into_iter();
-        name.flat_map(move |name| document.links_of(number, Some(name)))
-            .filter(move |link| link.key == key)
-            .map(|link| link.to)
+        document.links_of(number, Some(key)).map(|link| link.to)
     }
 }
 
