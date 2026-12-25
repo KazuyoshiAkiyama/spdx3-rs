@@ -36,6 +36,8 @@ jobs:
         run: |
           sed -nE 's/^\| `([^`]+)` .* `([0-9a-f]{64})` \|$/\2  \1/p' SOURCES.md > "$RUNNER_TEMP/sums"
           sha256sum --check --strict "$RUNNER_TEMP/sums"
+      - run: node tests/stringify.mjs
+      - run: git diff --exit-code
 
   wasm:
     runs-on: ubuntu-latest

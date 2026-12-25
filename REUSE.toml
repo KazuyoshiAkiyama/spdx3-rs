@@ -12,6 +12,13 @@ SPDX-FileCopyrightText = "2026 Kazuyoshi Akiyama"
 SPDX-License-Identifier = "MIT OR Apache-2.0"
 
 [[annotations]]
+path = "tests/stringify.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Kazuyoshi Akiyama"
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+SPDX-FileComment = "Written by tests/stringify.mjs."
+
+[[annotations]]
 path = "schema/spdx-json-schema-3.0.1.json"
 precedence = "override"
 SPDX-FileCopyrightText = "NOASSERTION"

@@ -11,6 +11,10 @@
 )]
 
 mod block;
+mod number;
+mod read;
 
+#[cfg(test)]
+mod cases;
 #[cfg(test)]
 mod random;

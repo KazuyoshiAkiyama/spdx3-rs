@@ -1,0 +1,106 @@
+// SPDX-FileCopyrightText: 2026 Kazuyoshi Akiyama
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The text of a JSON number.
+
+/// Whether `text` is one number of the JSON grammar.
+pub fn is_number(text: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let (mantissa, exponent) = split_exponent(text);
+    let mantissa = mantissa.strip_prefix('-').unwrap_or(mantissa);
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, "0"));
+    let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+    digits(whole)
+        && (whole == "0" || !whole.starts_with('0'))
+        && digits(fraction)
+        && digits(exponent)
+}
+
+/// Whether a reader that keeps the number as an `f64` and writes the shortest text for it writes the same value.
+pub fn is_exact(text: &str) -> bool {
+    // An f64 keeps 15 digits, whatever they are.
+    if text.len() <= 15 && !text.contains(['e', 'E']) {
+        return true;
+    }
+    let value = to_f64(text);
+    value.is_finite() && decimal(text) == decimal(&format!("{value:e}"))
+}
+
+fn to_f64(text: &str) -> f64 {
+    text.parse()
+        .expect("each number of the JSON grammar is one of Rust")
+}
+
+fn split_exponent(text: &str) -> (&str, &str) {
+    text.split_once(['e', 'E']).unwrap_or((text, "0"))
+}
+
+/// The digits of the absolute value without the zeros at both ends, and the power of ten of the last digit.
+/// None for an exponent past 64 bits, which no finite `f64` other than 0 has.
+fn decimal(text: &str) -> Option<(String, i128)> {
+    let (mantissa, exponent) = split_exponent(text.trim_start_matches('-'));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = [whole, fraction].concat();
+    let digits = digits.trim_start_matches('0');
+    let significant = digits.trim_end_matches('0');
+    if significant.is_empty() {
+        return Some((String::new(), 0));
+    }
+    let last = i128::from(exponent.parse::<i64>().ok()?) - fraction.len() as i128
+        + (digits.len() - significant.len()) as i128;
+    Some((significant.to_string(), last))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_numbers_of_json_are_numbers() {
+        for text in [
+            "0", "-0", "10", "0.5", "-1.50", "1e5", "1E+05", "0e-0", "12.5e10",
+        ] {
+            assert!(is_number(text), "{text}");
+        }
+        for text in [
+            "", "-", "01", "-01", "+1", ".5", "1.", "1.e5", "1e", "1e+", "1e5.0", "1e5e5", "--1",
+            "0x1", "1_0", "NaN", "Infinity", "-.5", "1.5.5", "1e+-5",
+        ] {
+            assert!(!is_number(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_number_is_exact_if_an_f64_gives_its_value_back() {
+        let zeros = "0".repeat(400);
+        for text in [
+            "1.0",
+            "-0",
+            "0.1",
+            "123456789012345",
+            "9007199254740992",
+            "1.7976931348623157e308",
+            "5e-324",
+            "100000000000000000000000",
+            "12.50e1",
+            "0e99999999999999999999999",
+            &format!("0.{zeros}15e402"),
+            &format!("1{zeros}e-400"),
+        ] {
+            assert!(is_exact(text), "{text}");
+        }
+        for text in [
+            "9007199254740993",
+            "0.1000000000000000055",
+            "1e400",
+            "-1e400",
+            "1e-400",
+            "3e-324",
+            "1e99999999999999999999999",
+            "1e-99999999999999999999999",
+            "12345678901234567890",
+        ] {
+            assert!(!is_exact(text), "{text}");
+        }
+    }
+}
