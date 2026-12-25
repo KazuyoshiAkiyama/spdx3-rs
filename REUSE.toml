@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Kazuyoshi Akiyama
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+version = 1
+SPDX-PackageName = "spdx3-rs"
+SPDX-PackageDownloadLocation = "https://github.com/KazuyoshiAkiyama/spdx3-rs"
+
+[[annotations]]
+path = "Cargo.lock"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Kazuyoshi Akiyama"
+SPDX-License-Identifier = "MIT OR Apache-2.0"

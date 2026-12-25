@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Kazuyoshi Akiyama
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "spdx3-rs"
+version = "0.0.2"
+edition = "2024"
+rust-version = "1.88"
+description = "Reads, searches, edits and writes SPDX 3 documents (early stage, no usable API yet)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/KazuyoshiAkiyama/spdx3-rs"
+publish = false
