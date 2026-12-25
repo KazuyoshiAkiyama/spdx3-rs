@@ -1115,6 +1115,15 @@ fn an_image_cannot_get_past_a_limit() {
             check(is_past, replace(&image, &string(&text), &longer));
         }
 
+        // The key `a` becomes `spdxId`, whose string is an id and not a text.
+        let node = format!(r#"{{"a":"{}"}}"#, "x".repeat(ID_BYTES + 1));
+        let image = graph(&[node]).to_image();
+        assert!(Document::from_image(&image).is_ok());
+        check(
+            true,
+            replace(&image, b"\x0c\x02@grapha", b"\x0c\x0c@graphspdxId"),
+        );
+
         let count = DEPTH - 3 - below;
         let node = format!(r#"{{"a":{}{}}}"#, "[".repeat(count), "]".repeat(count));
         let image = graph(&[node]).to_image();
