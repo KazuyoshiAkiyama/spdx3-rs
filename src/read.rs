@@ -14,9 +14,20 @@ pub const MAX_DEPTH: usize = 2000;
 #[derive(Debug, PartialEq)]
 pub enum ReadError {
     /// `offset`: the token that does not fit there, the wrong character or escape in a string, or the end of the input.
-    Syntax { offset: u64 },
+    Syntax {
+        offset: u64,
+    },
     /// `offset`: the bracket that opens one level too many.
-    TooDeep { offset: u64 },
+    TooDeep {
+        offset: u64,
+    },
+    TooLarge(Limit),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Limit {
+    Strings,
+    TextBytes,
 }
 
 /// The parts of a JSON text in its order. Strings and keys are UTF-8, except that a lone surrogate is 3 bytes in the same scheme.

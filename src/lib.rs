@@ -11,6 +11,7 @@
 )]
 
 mod block;
+mod intern;
 mod number;
 mod read;
 mod write;
