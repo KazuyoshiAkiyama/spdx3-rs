@@ -152,7 +152,6 @@ impl Interner {
         Ok(code)
     }
 
-    /// Takes away all pairs but the first `count`.
     pub fn truncate(&mut self, count: usize) {
         if count == self.len() {
             return;

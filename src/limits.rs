@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Kazuyoshi Akiyama
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The limits of a document. No real SBOM comes near them.
+//! The limits of a document, far above what SBOMs need.
 //!
-//! What is past one of them is refused with an error that names the [`Limit`](crate::Limit): in a text that is read, in a [`Change`](crate::Change) and in an image.
+//! What is past one of them is refused: a text and a [`Change`](crate::Change) with an error that names the [`Limit`](crate::Limit), an image with [`ImageError::Damaged`](crate::ImageError::Damaged).
 //! Lengths in bytes are those of the UTF-8 text after its escapes are resolved.
 
 use crate::column::MAX;
@@ -28,19 +28,20 @@ pub const NUMBER_CHARS: usize = 64;
 /// This also refuses a document whose `@context` is the official context as an object, which has 257 terms. SPDX 3.0.1 and its JSON schema ask for the URL of the context there.
 pub const PROPERTIES: usize = 256;
 
-/// Different names of properties in the whole document, those of the root and `@graph` itself included. A name that a change brought, replaced or took away counts on, also after [`Document::revert`](crate::Document::revert).
+/// Different names of properties in the whole document, those of the root and `@graph` itself included. A name that was read or that a change brought counts also when no object has it any more.
 pub const NAMES: usize = 4_096;
 
 /// Nodes, also those that were removed or taken back.
 pub const NODES: usize = 8 << 20;
 
-/// Different ids, and as many different other strings and numbers. Of the others, equal ones that changes bring count again.
-pub const STRINGS: usize = 0x0fff_ffff;
+/// Different ids, and as many different other strings and numbers. What changes brought counts too, also after it was taken back, and of the others equal ones count again.
+pub const STRINGS: usize = MAX;
 
-/// Bytes of the strings that [`STRINGS`] counts, for ids and for the others. Where addresses have 32 bits, the memory ends before.
+/// Bytes of the strings and numbers that are no ids, as [`STRINGS`] counts them. Ids have as many for their starts up to the last `/` or `#`, of which equal ones count once, and as many for the rest.
+/// What changes brought, ids and others together, counts against the fullest of the three.
+///
+/// Where addresses have 32 bits, the memory can end before, which can abort the program.
 pub const TEXT_BYTES: usize = u32::MAX as usize;
 
-/// Values in all nodes together. An object or array counts as two, beside what it holds. What changes brought counts too, also after it was replaced or taken back.
-pub const VALUES: usize = 0x0fff_ffff;
-
-const _: () = assert!(NODES <= MAX && STRINGS <= MAX && VALUES <= MAX);
+/// Values in all nodes together. An object or array counts as two, beside what it holds. What changes brought counts too, also after it was replaced or taken back. Each change of a property counts all values that the node has directly again.
+pub const VALUES: usize = MAX;

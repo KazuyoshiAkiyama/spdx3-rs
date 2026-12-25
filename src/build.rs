@@ -131,7 +131,6 @@ impl Keys {
         Ok(shape)
     }
 
-    /// Takes away all names and shapes but the first ones.
     pub fn truncate(&mut self, names: usize, shapes: usize) {
         self.names.truncate(names);
         self.roles.truncate(names);

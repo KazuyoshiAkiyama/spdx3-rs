@@ -40,7 +40,7 @@ pub enum ReadError {
     TooLarge {
         /// The limit.
         limit: Limit,
-        /// The place in bytes of what is too much: the start of the string, number, object or array, or the first byte past `max_bytes`.
+        /// The place in bytes where the text goes past the limit: the start of a string, a number, a word such as `true` or a bracket, or the first byte past `max_bytes`.
         offset: u64,
     },
 }
@@ -719,7 +719,7 @@ mod tests {
         }
     }
 
-    /// What does not end is refused before it takes memory.
+    /// What does not end is refused at its limit.
     #[test]
     fn a_token_without_an_end_is_refused_while_it_is_read() {
         for (start, more, most, error) in [
