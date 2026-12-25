@@ -31,6 +31,8 @@
 //!
 //! The SPDX 3 form of JSON-LD is read as it stands. Short ids are not expanded, and other contexts are not applied. [`ReadReport::standard_context`] tells whether the context is an official one.
 //! A document is not validated: unknown classes, properties and values are kept.
+//!
+//! On `wasm32-unknown-unknown`, call [`set_hash_seed`] with a random number before a document of a stranger is read or opened, or a prepared one can take very long.
 
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
