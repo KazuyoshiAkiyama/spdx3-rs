@@ -116,6 +116,15 @@ impl Keys {
         Ok(shape)
     }
 
+    /// Takes away all names and shapes but the first ones.
+    pub fn truncate(&mut self, names: usize, shapes: usize) {
+        self.names.truncate(names);
+        self.roles.truncate(names);
+        self.lossy.split_off(&(names as u32));
+        self.shapes.truncate(shapes);
+        self.facts.truncate(shapes);
+    }
+
     pub fn shape_count(&self) -> usize {
         self.shapes.len()
     }

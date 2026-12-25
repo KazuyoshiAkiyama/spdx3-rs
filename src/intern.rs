@@ -157,6 +157,21 @@ impl Interner {
         Ok(code)
     }
 
+    /// Takes away all pairs but the first `count`.
+    pub fn truncate(&mut self, count: usize) {
+        if count == self.len() {
+            return;
+        }
+        self.bytes.truncate(self.starts[count] as usize);
+        self.starts.truncate(count + 1);
+        self.besides.truncate(count);
+        self.hashes.truncate(count);
+        self.table.places.fill(0);
+        for code in 0..count as u32 {
+            self.table.enter(code, |_, code| self.hashes[code as usize]);
+        }
+    }
+
     /// The bytes of all strings, where each starts and the last one ends, and the words beside them.
     pub fn into_parts(self) -> (Vec<u8>, Vec<u32>, Vec<u32>) {
         (self.bytes, self.starts, self.besides)
@@ -184,6 +199,12 @@ mod tests {
         );
         assert_eq!(codes.code(b"", 0), Ok(10_000));
         assert_eq!(codes.text(10_000), b"");
+
+        codes.truncate(3);
+        assert_eq!(codes.find(b"word 1", 7), Some(2));
+        assert_eq!(codes.find(b"word 1", 8), None);
+        assert_eq!(codes.code(b"word 9", 7), Ok(3));
+        assert_eq!((codes.len(), codes.text(3)), (4, &b"word 9"[..]));
     }
 
     /// Among 300,000 hashes of 32 bits about 10 pairs are equal.

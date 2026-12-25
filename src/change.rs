@@ -256,7 +256,7 @@ impl Document {
     ///
     /// The first change that names an id, and the first call for ids or links after any change, take time in proportion to the document. So put changes that belong together into one [`Change`].
     ///
-    /// What a change brought stays in memory after [`Document::revert`], which can make it again. Only a document from [`Document::from_image`] of [`Document::to_image`] is without it.
+    /// A change that is refused leaves nothing. What another one brought stays in memory after [`Document::revert`], which can make it again. Only a document from [`Document::from_image`] of [`Document::to_image`] is without it.
     pub fn apply(&mut self, change: Change) -> Result<Undo, EditError> {
         let mut undo = Undo {
             identity: self.identity.number(),
@@ -306,7 +306,7 @@ impl Document {
     }
 
     /// The sizes of what edits add to.
-    pub(crate) fn sizes(&self) -> [usize; 7] {
+    pub(crate) fn sizes(&self) -> [usize; 10] {
         [
             self.pattern.len(),
             self.cells,
@@ -315,11 +315,14 @@ impl Document {
             self.more_texts.len(),
             self.more_ids.len(),
             self.more_bytes,
+            self.keys.len(),
+            self.keys.shape_count(),
+            self.node_count as usize,
         ]
     }
 
     /// Takes away what a refused change added.
-    fn cut(&mut self, sizes: [usize; 7]) {
+    fn cut(&mut self, sizes: [usize; 10]) {
         let [
             pattern,
             cells,
@@ -328,6 +331,9 @@ impl Document {
             more_texts,
             more_ids,
             more_bytes,
+            names,
+            shapes,
+            node_count,
         ] = sizes;
         self.pattern.truncate(pattern);
         self.cells = cells;
@@ -339,6 +345,9 @@ impl Document {
             self.id_table = OnceLock::new();
         }
         self.more_bytes = more_bytes;
+        self.keys.truncate(names, shapes);
+        self.node_count = node_count as u32;
+        self.edited.split_off(&self.node_count);
     }
 
     fn exchange(&mut self, undo: &mut Undo) {

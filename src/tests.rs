@@ -447,7 +447,8 @@ fn a_change_is_made_whole_or_not_at_all() {
             .set(a, "x", "1")
             .append("{}")
             .remove(b)
-            .rename(a, "c");
+            .rename(a, "c")
+            .set(a, "new \u{e9}", r#"{"\ud800":1}"#);
         change.root(r#"{"@graph":[],"y":1}"#);
         change
     };
@@ -455,43 +456,43 @@ fn a_change_is_made_whole_or_not_at_all() {
     let cases: [(Add, &str); 10] = [
         (
             |change, a, _| _ = change.set(a, "x", "{"),
-            "operation 5: not JSON at byte 1",
+            "operation 6: not JSON at byte 1",
         ),
         (
             |change, a, _| _ = change.set(a, "x", ""),
-            "operation 5: not JSON at byte 0",
+            "operation 6: not JSON at byte 0",
         ),
         (
             |change, a, _| _ = change.insert(a, "x", "1 2"),
-            "operation 5: not JSON at byte 2",
+            "operation 6: not JSON at byte 2",
         ),
         (
             |change, _, b| _ = change.set(b, "x", "1"),
-            "operation 5: there is no node 1",
+            "operation 6: there is no node 1",
         ),
         (
             |change, _, _| _ = change.remove(NodeId::from(9)),
-            "operation 5: there is no node 9",
+            "operation 6: there is no node 9",
         ),
         (
             |change, _, _| _ = change.append("[]"),
-            "operation 5: the JSON value is not an object",
+            "operation 6: the JSON value is not an object",
         ),
         (
             |change, a, _| _ = change.replace(a, "1"),
-            "operation 5: the JSON value is not an object",
+            "operation 6: the JSON value is not an object",
         ),
         (
             |change, _, _| _ = change.root("[]"),
-            "operation 5: the JSON value is not an object",
+            "operation 6: the JSON value is not an object",
         ),
         (
             |change, _, _| _ = change.root(r#"{"type":1}"#),
-            "operation 5: the root has no empty @graph",
+            "operation 6: the root has no empty @graph",
         ),
         (
             |change, _, _| _ = change.root(r#"{"@graph":[{}]}"#),
-            "operation 5: the root has no empty @graph",
+            "operation 6: the root has no empty @graph",
         ),
     ];
     let (revision, sizes) = (document.revision(), document.sizes());
@@ -506,13 +507,15 @@ fn a_change_is_made_whole_or_not_at_all() {
         assert_eq!((document.len(), document.nth(1).unwrap().at()), (2, b));
         assert_eq!(document.sizes(), sizes, "it frees what it brought");
         assert!(document.get("c").is_none() && document.get("a").is_some());
+        assert!(document.key("new \u{e9}").is_none() && document.key("to").is_some());
     }
     let undo = document.apply(start()).unwrap();
     let appended = document.nth(1).unwrap().at();
-    assert_eq!(undo.changed(), [a, appended, b, a]);
+    assert_eq!(undo.changed(), [a, appended, b, a, a]);
+    assert_eq!(appended, NodeId::from(2), "no number is lost");
     assert_eq!(
         source(&document),
-        r#"{"@graph":[{"spdxId":"c","to":["c"],"x":1},{}],"y":1}"#
+        r#"{"@graph":[{"spdxId":"c","to":["c"],"x":1,"new é":{"\ud800":1}},{}],"y":1}"#
     );
 }
 
