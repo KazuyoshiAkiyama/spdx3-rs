@@ -63,11 +63,11 @@ fn each_fixture_is_in_the_list_of_sources() {
     let mut listed: Vec<_> = sources
         .lines()
         .filter_map(|line| Some(line.strip_prefix("| `")?.split_once('`')?.0))
-        .filter(|name| !name.starts_with("../"))
         .collect();
     listed.sort();
     let fixtures = fixtures();
-    let found: Vec<_> = fixtures.iter().map(|(name, _)| name).collect();
+    let mut found = vec!["../../schema/spdx-json-schema-3.0.1.json"];
+    found.extend(fixtures.iter().map(|(name, _)| name.as_str()));
     assert!(found.len() > 30);
     assert_eq!(found, listed);
 }

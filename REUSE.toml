@@ -6,7 +6,8 @@ SPDX-PackageName = "spdx3-rs"
 SPDX-PackageDownloadLocation = "https://github.com/KazuyoshiAkiyama/spdx3-rs"
 
 [[annotations]]
-path = "Cargo.lock"
+# In the package, Cargo writes the other two without a header.
+path = ["Cargo.lock", "Cargo.toml", ".cargo_vcs_info.json"]
 precedence = "override"
 SPDX-FileCopyrightText = "2026 Kazuyoshi Akiyama"
 SPDX-License-Identifier = "MIT OR Apache-2.0"
@@ -55,6 +56,6 @@ SPDX-FileComment = "The source names no copyright holder. The SPDX specification
 [[annotations]]
 path = "tests/fixtures/zephyr/**"
 precedence = "override"
-SPDX-FileCopyrightText = "NOASSERTION"
+SPDX-FileCopyrightText = "2026 Benjamin Cabé"
 SPDX-License-Identifier = "CC0-1.0"
-SPDX-FileComment = "The source names no copyright holder."
+SPDX-FileComment = "The NOTICE file of the source repository says 'Copyright 2026 Benjamin Cabé', and its LICENSE file is Apache-2.0. CC0-1.0 is the data license that the documents state."

@@ -35,6 +35,7 @@ jobs:
         working-directory: tests/fixtures
         run: |
           sed -nE 's/^\| `([^`]+)` .* `([0-9a-f]{64})` \|$/\2  \1/p' SOURCES.md > "$RUNNER_TEMP/sums"
+          [ "$(wc -l < "$RUNNER_TEMP/sums")" = "$(grep -c '^| `' SOURCES.md)" ]
           sha256sum --check --strict "$RUNNER_TEMP/sums"
       - run: node tests/schema_table.mjs
       - run: node tests/stringify.mjs
