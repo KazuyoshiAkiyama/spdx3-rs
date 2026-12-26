@@ -130,8 +130,7 @@ pub struct Array<'a> {
 /// ```
 #[derive(Clone, Copy)]
 pub struct Text<'a> {
-    start: &'a str,
-    end: &'a str,
+    document: &'a Document,
     id: TextId,
 }
 
@@ -400,10 +399,8 @@ impl<'a> Number<'a> {
 impl<'a> Text<'a> {
     /// The string of a cell.
     pub(crate) fn new(document: &'a Document, word: u32) -> Text<'a> {
-        let word = document.current_word(word);
-        let (start, end) = document.parts(word);
-        let id = TextId(word);
-        Text { start, end, id }
+        let id = TextId(document.current_word(word));
+        Text { document, id }
     }
 
     /// Its number.
@@ -415,7 +412,7 @@ impl<'a> Text<'a> {
 
     /// The string in two parts, without a copy. Where it is split can change with each version.
     pub fn as_parts(self) -> (&'a str, &'a str) {
-        (self.start, self.end)
+        self.document.parts(self.id.0)
     }
 
     /// The string, copied if it is stored in two parts.
@@ -427,7 +424,8 @@ impl<'a> Text<'a> {
     }
 
     fn bytes(self) -> impl Iterator<Item = u8> {
-        self.start.bytes().chain(self.end.bytes())
+        let (start, end) = self.as_parts();
+        start.bytes().chain(end.bytes())
     }
 }
 
@@ -460,7 +458,8 @@ impl Hash for Text<'_> {
 
 impl PartialEq<str> for Text<'_> {
     fn eq(&self, other: &str) -> bool {
-        other.strip_prefix(self.start) == Some(self.end)
+        let (start, end) = self.as_parts();
+        other.strip_prefix(start) == Some(end)
     }
 }
 
@@ -502,7 +501,8 @@ impl fmt::Display for Value<'_> {
             Value::Number(number) => number.fmt(f),
             Value::Text(text) => {
                 let mut out = Vec::new();
-                write_string(&mut out, text.start, text.end);
+                let (start, end) = text.as_parts();
+                write_string(&mut out, start, end);
                 f.write_str(&String::from_utf8_lossy(&out))
             }
             Value::Object(object) => object.fmt(f),

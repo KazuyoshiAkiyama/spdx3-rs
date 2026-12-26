@@ -422,6 +422,7 @@ fn texts_compare_by_content() {
         ["spdxId", "name", "comment", "x", "y"].map(|key| object.text(key).unwrap());
     assert!(id == name && name < comment && x < id && id == "a/b" && id != "a/" && x < y);
     assert_eq!((id.to_str(), id.as_parts()), ("a/b".into(), ("a/", "b")));
+    #[expect(clippy::mutable_key_type, reason = "the hash is of the string alone")]
     let set = std::collections::HashSet::from([id, name, comment]);
     assert_eq!(set.len(), 2);
     assert_eq!(
