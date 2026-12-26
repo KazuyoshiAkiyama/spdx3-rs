@@ -4,7 +4,10 @@
 //! The tables of a document as bytes, which are faster to read than JSON.
 
 use std::fmt;
+use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::OnceLock;
+use std::task::{Context, Poll, Waker};
 
 use crate::build::{Keys, Role, keys_of};
 use crate::column::{Bits, Column, Packer, fold, unfold};
@@ -131,6 +134,22 @@ impl Strings {
     }
 }
 
+/// The numbers in columns that one step reads.
+const STEP: usize = 1 << 21;
+
+/// Ends a step: the next poll goes on from here.
+async fn pause() {
+    let mut is_over = false;
+    poll_fn(|context| {
+        if std::mem::replace(&mut is_over, true) {
+            return Poll::Ready(());
+        }
+        context.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+}
+
 /// The part of an image that is not read yet.
 struct Input<'a>(&'a [u8]);
 
@@ -188,6 +207,26 @@ impl<'a> Input<'a> {
         let count = zeros.unwrap_or(next.len());
         self.0 = &self.0[count..];
         count
+    }
+
+    /// Numbers below `end` for the rows of a column.
+    fn column(
+        &mut self,
+        rows: usize,
+        end: usize,
+        values: &mut Packer,
+        mut visit: impl FnMut(usize),
+    ) -> Read<()> {
+        let mut last = 0;
+        let mut left = rows;
+        while left > 0 {
+            let code = self.near(&mut last, end)?;
+            let same = 1 + self.zeros(left - 1);
+            values.push_same(code, same);
+            left -= same;
+            visit(code as usize);
+        }
+        Ok(())
     }
 
     fn take(&mut self, length: usize) -> Read<&'a [u8]> {
@@ -383,6 +422,36 @@ impl Document {
     ///
     /// Unstable: it can change before version 1.0.
     pub fn from_image(image: &[u8]) -> Result<Document, ImageError> {
+        let mut read = pin!(Document::from_image_in_steps(image));
+        loop {
+            if let Poll::Ready(read) = read.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                return read;
+            }
+        }
+    }
+
+    /// The same as [`Document::from_image`] in steps, for a program that has other work on the same thread, such as a web page. Each poll does one step, and only the last one is ready.
+    ///
+    /// ```
+    /// # let json = br#"{"@graph":[{"type":"Person","name":"Ann"}]}"#;
+    /// # use spdx3_rs::Document;
+    /// use std::task::{Context, Poll, Waker};
+    ///
+    /// let image = Document::from_slice(json)?.to_image();
+    /// let mut reading = Box::pin(Document::from_image_in_steps(&image));
+    /// let mut steps = 1;
+    /// let document = loop {
+    ///     match reading.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+    ///         Poll::Ready(document) => break document?,
+    ///         Poll::Pending => steps += 1,
+    ///     }
+    /// };
+    /// assert!(steps > 1 && document.len() == 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// Unstable: it can change before version 1.0.
+    pub async fn from_image_in_steps(image: &[u8]) -> Result<Document, ImageError> {
         let mut input = Input(image);
         check(input.take(MAGIC.len())? == MAGIC)?;
         if input.number()? != LAYOUT || input.take(8)? != REFERENCE_KEYS_HASH.to_le_bytes() {
@@ -397,12 +466,16 @@ impl Document {
         let (root, _) = input.strings(usize::MAX)?;
         let keys = input.keys()?;
         let (prefixes, longest_prefix) = input.strings(STRING_BYTES)?;
+        pause().await;
         let (tails, longest_tail) = input.strings(STRING_BYTES)?;
+        pause().await;
         let mut last = 0;
         let prefix_of: Column = (0..tails.count)
             .map(|_| input.near(&mut last, prefixes.count))
             .collect::<Read<_>>()?;
+        pause().await;
         let (texts, _) = input.strings(STRING_BYTES)?;
+        pause().await;
 
         let depth = if root.count > 0 { 2 } else { 0 };
         let mut pattern = Vec::new();
@@ -425,6 +498,7 @@ impl Document {
         let mut values = Packer::new();
         let mut first = 0;
         let mut cells = 0;
+        let mut since_pause = 0;
         let mut tops = Vec::with_capacity(groups.len());
         for ((slot, leaves), &rows) in groups.iter().zip(&rows) {
             check(rows > 0)?;
@@ -439,18 +513,17 @@ impl Document {
                 check(rows as usize <= input.0.len())?;
                 first += rows;
                 let end = if leaf == ID { tails.count } else { texts.count };
-                let mut last = 0;
-                let mut left = rows as usize;
-                while left > 0 {
-                    let code = input.near(&mut last, end)?;
-                    let same = 1 + input.zeros(left - 1);
-                    values.push_same(code, same);
-                    left -= same;
+                input.column(rows as usize, end, &mut values, |code| {
                     if leaf == LITERAL {
-                        literals.set(code as usize);
+                        literals.set(code);
                     } else if is_own_id {
-                        own_ids.set(code as usize);
+                        own_ids.set(code);
                     }
+                })?;
+                since_pause += rows as usize;
+                if since_pause > STEP {
+                    since_pause = 0;
+                    pause().await;
                 }
             }
         }
