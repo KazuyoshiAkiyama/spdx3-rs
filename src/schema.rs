@@ -3,6 +3,8 @@
 
 //! What the library knows of the SPDX 3 model. Names are as in the official JSON-LD context, such as `software_File`.
 
+use std::cmp::Reverse;
+
 use crate::schema_table::{CLASSES, REFERENCE_KEYS};
 
 /// The versions of SPDX whose classes and properties are known.
@@ -35,6 +37,35 @@ pub(crate) fn is_known(class: &str) -> bool {
     CLASSES
         .binary_search_by_key(&class, |&(name, _)| name)
         .is_ok()
+}
+
+/// The class that sorts first tells the most about a node: a known one, then one of the profile that comes first here, then by the alphabet.
+pub(crate) fn precedence(class: &str) -> impl Ord + use<> {
+    const PROFILES: [&str; 9] = [
+        "ai",
+        "dataset",
+        "build",
+        "security",
+        "expandedlicensing",
+        "simplelicensing",
+        "software",
+        "extension",
+        "core",
+    ];
+    let is_known = is_known(class);
+    let profile = match class.split_once('_') {
+        Some((profile, _)) => profile,
+        None if is_known => "core",
+        None => "",
+    };
+    let place = PROFILES.iter().position(|&name| name == profile);
+    (
+        class.is_empty(),
+        !is_known,
+        place.unwrap_or(PROFILES.len()),
+        class.to_lowercase(),
+        Reverse(class.to_string()),
+    )
 }
 
 /// Whether the strings under the property `key` are ids of other objects.

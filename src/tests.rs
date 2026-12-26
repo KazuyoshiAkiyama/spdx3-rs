@@ -456,13 +456,36 @@ fn the_class_is_the_most_telling_type() {
             Some("software_File"),
         ),
         (r#"["x_New","Element"]"#, Some("Element")),
-        (r#"["x_New","x_Other"]"#, Some("x_New")),
+        (
+            r#"["software_Package","software_File"]"#,
+            Some("software_File"),
+        ),
+        (r#"["Person","software_Package"]"#, Some("software_Package")),
+        (r#"["software_File","ai_AIPackage"]"#, Some("ai_AIPackage")),
+        (r#"["Tool","Relationship"]"#, Some("Relationship")),
+        (
+            r#"["software_Sbom","Bom","build_Build","Element"]"#,
+            Some("build_Build"),
+        ),
+        (r#"["ai_New","Person"]"#, Some("Person")),
+        (r#"["x_New","core_New","ai_New"]"#, Some("ai_New")),
+        (r#"["x_New","core_New"]"#, Some("core_New")),
+        (r#"["x_b","x_New","x_B"]"#, Some("x_b")),
+        (r#"["","x_New"]"#, Some("x_New")),
+        (r#"[3,"x_New","x_New"]"#, Some("x_New")),
         ("[]", None),
         ("3", None),
     ] {
-        let document = graph(&[format!(r#"{{"type":{types}}}"#)]);
-        let class = document.nth(0).unwrap().class();
-        assert_eq!(class.map(|class| class.to_string()).as_deref(), expected);
+        let types = parse(types.as_bytes()).unwrap();
+        let backwards: Vec<_> = types.items().iter().rev().collect();
+        let backwards = backwards.iter().map(|item| item.json(JsonForm::Source, 0));
+        let backwards = format!("[{}]", backwards.collect::<Vec<_>>().join(","));
+        for types in [types.json(JsonForm::Source, 0), backwards] {
+            let document = graph(&[format!(r#"{{"type":{types}}}"#)]);
+            let class = document.nth(0).unwrap().class();
+            let class = class.map(|class| class.to_string());
+            assert_eq!(class.as_deref(), expected, "{types}");
+        }
     }
 }
 
