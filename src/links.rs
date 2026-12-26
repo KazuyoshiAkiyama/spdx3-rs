@@ -68,6 +68,16 @@ struct Plan {
     references: Vec<[u32; 2]>,
 }
 
+const NO_NODE: u32 = u32::MAX;
+
+/// The nodes that have an id. A correct document has one for each.
+struct Owners {
+    /// Id -> its first node, or NO_NODE.
+    first: Vec<u32>,
+    /// An id in the upper half and a further node of it in the lower one, ascending.
+    more: Vec<u64>,
+}
+
 struct Plans {
     groups: Vec<Plan>,
     /// By the number of the node, ascending.
@@ -80,7 +90,7 @@ struct Plans {
 pub struct Index {
     plans: Plans,
     /// Id -> the nodes that have it.
-    owners: Links,
+    owners: Owners,
     /// Id -> the nodes that refer to it, with a place in `link_keys`. Made when it is first asked for.
     referrers: OnceLock<Links>,
 }
@@ -159,13 +169,20 @@ impl Plans {
 impl Index {
     fn new(document: &Document) -> Index {
         let plans = Plans::new(document);
-        let owners = Links::new(document.id_count(), 0, |to| {
-            for (node, plan, row, rows) in plans.nodes(document) {
-                if let Some(column) = plan.own {
-                    to.add(document.id_at(column, row, rows), node, 0);
+        let mut owners = Owners {
+            first: vec![NO_NODE; document.id_count()],
+            more: Vec::new(),
+        };
+        for (node, plan, row, rows) in plans.nodes(document) {
+            if let Some(column) = plan.own {
+                let id = document.id_at(column, row, rows);
+                match &mut owners.first[id as usize] {
+                    first if *first == NO_NODE => *first = node,
+                    _ => owners.more.push(u64::from(id) << 32 | u64::from(node)),
                 }
             }
-        });
+        }
+        owners.more.sort_unstable();
         Index {
             plans,
             owners,
@@ -293,7 +310,13 @@ impl Document {
 
     /// The nodes with an id, ascending.
     fn owners(&self, id: u32) -> impl Iterator<Item = u32> {
-        self.index().owners.get(id).map(|(node, _)| node)
+        let Owners { first, more } = &self.index().owners;
+        let first = Some(first[id as usize]).filter(|&node| node != NO_NODE);
+        let start = more.partition_point(|&pair| pair < u64::from(id) << 32);
+        let more = more[start..]
+            .iter()
+            .take_while(move |&&pair| pair >> 32 == u64::from(id));
+        first.into_iter().chain(more.map(|&pair| pair as u32))
     }
 
     /// The first node with an id.
