@@ -907,7 +907,10 @@ fn a_step_of_an_image_is_short_inside_a_group_too() {
     let mut document = graph(&nodes);
     let as_read = steps(document.clone());
     // The string of a node has two passes for its order, a length and its bytes, and a node has the number of its group.
-    assert!(as_read >= 500, "{as_read}");
+    assert!((500..600).contains(&as_read), "{as_read}");
+
+    let nodes: Vec<_> = (0..1_000).map(|n| format!(r#"{{"a{n}":1}}"#)).collect();
+    steps(graph(&nodes));
 
     let json = source(&document).len();
     document.apply(Change::new().append("{}").clone()).unwrap();
