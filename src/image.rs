@@ -166,7 +166,7 @@ fn next_step<T>(reading: Pin<&mut (impl Future<Output = T> + ?Sized)>) -> Option
 /// let mut reader = ImageReader::new(Document::from_slice(json)?.to_image());
 /// let mut steps = 1;
 /// let document = loop {
-///     match reader.next() {
+///     match reader.step() {
 ///         Some(document) => break document?,
 ///         None => steps += 1,
 ///     }
@@ -182,13 +182,12 @@ impl ImageReader {
         ImageReader(Box::pin(async move { Document::read_image(&image).await }))
     }
 
-    /// Does the next step, and gives the document or the error after the last one. A step has no fixed length: it grows with the document.
+    /// Does the next step. `None` means that more steps follow; the last one gives the document or the error. A step has no fixed length: it grows with the document.
     ///
     /// # Panics
     ///
     /// If it is called again after the last step.
-    #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Option<Result<Document, ImageError>> {
+    pub fn step(&mut self) -> Option<Result<Document, ImageError>> {
         next_step(self.0.as_mut())
     }
 }
