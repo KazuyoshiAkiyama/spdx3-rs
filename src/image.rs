@@ -6,15 +6,16 @@
 use std::fmt;
 use std::future::poll_fn;
 use std::pin::{Pin, pin};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
-use crate::build::{Keys, Role, keys_of};
+use crate::build::{Keys, Reader, Role, keys_of};
 use crate::column::{Bits, Column, Packer, fold, unfold};
 use crate::limits::*;
 use crate::number::is_number;
 use crate::schema_table::REFERENCE_KEYS;
 use crate::store::*;
+use crate::write::WriteOptions;
 
 const MAGIC: &[u8; 8] = b"spdx3-rs";
 /// Counts up with each change of the format.
@@ -70,28 +71,6 @@ fn push(out: &mut Vec<u8>, mut number: u64) {
 fn push_near(out: &mut Vec<u8>, last: &mut u32, number: u32) {
     let distance = i64::from(number) - i64::from(std::mem::replace(last, number));
     push(out, fold(distance));
-}
-
-fn push_strings<'a>(out: &mut Vec<u8>, strings: impl ExactSizeIterator<Item = &'a str> + Clone) {
-    push(out, strings.len() as u64);
-    strings
-        .clone()
-        .for_each(|text| push(out, (text.len() as u64) << 1 | u64::from(is_hash(text))));
-    for text in strings {
-        if is_hash(text) {
-            let digit = |digit: u8| {
-                if digit < b'a' {
-                    digit - b'0'
-                } else {
-                    digit - b'a' + 10
-                }
-            };
-            let pairs = text.as_bytes().as_chunks::<2>().0.iter();
-            out.extend(pairs.map(|&[high, low]| digit(high) << 4 | digit(low)));
-        } else {
-            out.extend_from_slice(text.as_bytes());
-        }
-    }
 }
 
 /// Strings in the order in which the columns name them, so that a compressor finds like beside like.
@@ -152,6 +131,129 @@ fn next_step<T>(reading: Pin<&mut (impl Future<Output = T> + ?Sized)>) -> Option
     match reading.poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(read) => Some(read),
         Poll::Pending => None,
+    }
+}
+
+/// The work of a step of the writer. A number counts as 1, and so do 8 bytes of a string and 1 byte of JSON.
+const WRITE_STEP: usize = 1 << 18;
+
+/// Calls `write` for each item. False if the work that `write` returned uses up `left` before.
+fn fill<T>(
+    out: &mut Vec<u8>,
+    left: &mut usize,
+    items: &mut impl Iterator<Item = T>,
+    write: &mut impl FnMut(&mut Vec<u8>, T) -> usize,
+) -> bool {
+    let mut rest = *left;
+    for item in items {
+        let work = write(out, item);
+        if work >= rest {
+            return false;
+        }
+        rest -= work;
+    }
+    *left = rest;
+    true
+}
+
+fn swap(bytes: &mut Vec<u8>, shared: &Mutex<Vec<u8>>) {
+    std::mem::swap(bytes, &mut *shared.lock().expect("no holder panics"));
+}
+
+/// The bytes that the caller gave to a step.
+struct Output {
+    bytes: Vec<u8>,
+    /// Has the bytes between two steps.
+    shared: Arc<Mutex<Vec<u8>>>,
+    /// The work of a step, and what is left of it for this one.
+    step: usize,
+    left: usize,
+}
+
+impl Output {
+    async fn end_step(&mut self) {
+        swap(&mut self.bytes, &self.shared);
+        pause().await;
+        swap(&mut self.bytes, &self.shared);
+        self.left = self.step;
+    }
+
+    async fn each<T>(
+        &mut self,
+        mut items: impl Iterator<Item = T>,
+        mut write: impl FnMut(&mut Vec<u8>, T) -> usize,
+    ) {
+        while !fill(&mut self.bytes, &mut self.left, &mut items, &mut write) {
+            self.end_step().await;
+        }
+    }
+
+    async fn strings<'a>(&mut self, strings: impl ExactSizeIterator<Item = &'a str> + Clone) {
+        let work = |text: &str| 1 + text.len() / 8;
+        push(&mut self.bytes, strings.len() as u64);
+        self.each(strings.clone(), |out, text| {
+            push(out, (text.len() as u64) << 1 | u64::from(is_hash(text)));
+            work(text)
+        })
+        .await;
+        self.each(strings, |out, text| {
+            if is_hash(text) {
+                let digit = |digit: u8| {
+                    if digit < b'a' {
+                        digit - b'0'
+                    } else {
+                        digit - b'a' + 10
+                    }
+                };
+                let pairs = text.as_bytes().as_chunks::<2>().0.iter();
+                out.extend(pairs.map(|&[high, low]| digit(high) << 4 | digit(low)));
+            } else {
+                out.extend_from_slice(text.as_bytes());
+            }
+            work(text)
+        })
+        .await;
+    }
+}
+
+/// The bytes of [`Document::to_image`] in pieces, for a program that does other work between them, such as a server.
+///
+/// Unstable: it can change before version 1.0.
+///
+/// ```
+/// # let json = br#"{"@graph":[{"type":"Person","name":"Ann"}]}"#;
+/// use spdx3_rs::Document;
+///
+/// let document = Document::from_slice(json)?;
+/// // The user can go on with `document` while the image of its clone is made.
+/// let mut pieces = document.clone().into_image_pieces();
+/// let mut image = Vec::new();
+/// while pieces.next(&mut image) {}
+/// assert_eq!(image, document.to_image());
+/// # Ok::<(), spdx3_rs::ReadError>(())
+/// ```
+pub struct ImagePieces {
+    /// None after the last step.
+    writing: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    /// Has the bytes of the caller during a step.
+    shared: Arc<Mutex<Vec<u8>>>,
+}
+
+impl ImagePieces {
+    /// Does the next step and appends the bytes that are ready to `out`, which can be none. False if nothing was left.
+    ///
+    /// A step is short in a large document too. But a document that was changed is first written as JSON and read again, and one step does all of [`Reader::finish`].
+    pub fn next(&mut self, out: &mut Vec<u8>) -> bool {
+        let Some(writing) = &mut self.writing else {
+            return false;
+        };
+        swap(out, &self.shared);
+        let is_over = next_step(writing.as_mut()).is_some();
+        swap(out, &self.shared);
+        if is_over {
+            self.writing = None;
+        }
+        true
     }
 }
 
@@ -365,69 +467,137 @@ impl Document {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn to_image(&self) -> Vec<u8> {
-        if !self.is_as_read {
-            return self.rebuilt().to_image();
+        let mut pieces = self.clone().into_image_pieces();
+        let mut image = Vec::new();
+        while pieces.next(&mut image) {}
+        image
+    }
+
+    /// Gives the bytes of [`Document::to_image`] in pieces.
+    ///
+    /// Unstable: it can change before version 1.0.
+    pub fn into_image_pieces(self) -> ImagePieces {
+        self.image_pieces(WRITE_STEP)
+    }
+
+    pub(crate) fn image_pieces(self, step: usize) -> ImagePieces {
+        let shared = Arc::default();
+        ImagePieces {
+            writing: Some(Box::pin(self.write_image(Arc::clone(&shared), step))),
+            shared,
         }
-        let base = &self.base;
-        let mut out = MAGIC.to_vec();
-        push(&mut out, LAYOUT);
-        out.extend(REFERENCE_KEYS_HASH.to_le_bytes());
-        push(&mut out, u64::from(self.report.replaced_utf8));
-        push(&mut out, self.report.replaced_surrogates);
-        push(&mut out, self.report.inexact_numbers);
-        push_strings(&mut out, self.root_json().into_iter());
-        let names: Vec<_> = (0..self.keys.len() as u32)
-            .map(|key| self.keys.name(key))
-            .collect();
-        push_strings(&mut out, names.iter().copied());
-        push(&mut out, self.keys.shape_count() as u64);
-        for shape in 0..self.keys.shape_count() {
-            let keys = keys_of(self.keys.of_shape(shape));
-            push(&mut out, keys.len() as u64);
-            keys.for_each(|key| push(&mut out, key.into()));
-        }
+    }
+
+    async fn write_image(self, shared: Arc<Mutex<Vec<u8>>>, step: usize) {
+        let mut output = Output {
+            bytes: Vec::new(),
+            shared,
+            step,
+            left: step,
+        };
+        swap(&mut output.bytes, &output.shared);
+        let document = if self.is_as_read {
+            self
+        } else {
+            self.rebuilt(&mut output).await
+        };
+        let (base, keys) = (&document.base, &document.keys);
+
+        // The values are written last, but they give the strings their order. One long `Vec` would be copied as a whole when it grows.
         let mut ids = Order::new(base.tails.count);
         let mut texts = Order::new(base.texts.count);
         let mut values = Vec::new();
+        let mut part = Vec::new();
         for top in &base.groups {
-            for (kind, places) in self.columns(top) {
+            for (kind, mut places) in document.columns(top) {
                 let order = if kind == ID { &mut ids } else { &mut texts };
                 let mut last = 0;
-                for at in places {
-                    push_near(&mut values, &mut last, order.place(base.values.get(at)));
+                let mut write = |out: &mut Vec<u8>, at| {
+                    push_near(out, &mut last, order.place(base.values.get(at)));
+                    1
+                };
+                while !fill(&mut part, &mut output.left, &mut places, &mut write) {
+                    part.shrink_to_fit();
+                    values.push(std::mem::take(&mut part));
+                    output.end_step().await;
                 }
             }
         }
-        push_strings(&mut out, base.prefixes.iter());
-        push_strings(
-            &mut out,
-            ids.codes.iter().map(|&id| base.tails.get(id as usize)),
-        );
-        let mut last = 0;
-        for &id in &ids.codes {
-            push_near(&mut out, &mut last, base.prefix_of.get(id as usize));
-        }
-        push_strings(
-            &mut out,
-            texts
-                .codes
-                .iter()
-                .map(|&text| base.texts.get(text as usize)),
-        );
+        values.push(part);
 
-        push(&mut out, base.groups.len() as u64);
-        for top in &base.groups {
-            for word in self.group_cells(top) {
+        let out = &mut output.bytes;
+        out.extend(MAGIC);
+        push(out, LAYOUT);
+        out.extend(REFERENCE_KEYS_HASH.to_le_bytes());
+        push(out, u64::from(document.report.replaced_utf8));
+        push(out, document.report.replaced_surrogates);
+        push(out, document.report.inexact_numbers);
+        output.strings(document.root_json().into_iter()).await;
+        let names = (0..keys.len() as u32).map(|key| keys.name(key));
+        output.strings(names).await;
+        push(&mut output.bytes, keys.shape_count() as u64);
+        output
+            .each(0..keys.shape_count(), |out, shape| {
+                let keys = keys_of(keys.of_shape(shape));
+                let work = 1 + keys.len();
+                push(out, keys.len() as u64);
+                keys.for_each(|key| push(out, key.into()));
+                work
+            })
+            .await;
+        output.strings(base.prefixes.iter()).await;
+        let tails = ids.codes.iter().map(|&id| base.tails.get(id as usize));
+        output.strings(tails).await;
+        let mut last = 0;
+        output
+            .each(ids.codes.iter(), |out, &id| {
+                push_near(out, &mut last, base.prefix_of.get(id as usize));
+                1
+            })
+            .await;
+        let texts = texts.codes.iter();
+        output
+            .strings(texts.map(|&text| base.texts.get(text as usize)))
+            .await;
+
+        push(&mut output.bytes, base.groups.len() as u64);
+        let cells = base.groups.iter().flat_map(|top| document.group_cells(top));
+        output
+            .each(cells, |out, word| {
                 let rest = if is_leaf(word) { 0 } else { payload(word) };
-                push(&mut out, (rest as u64) << 3 | u64::from(kind(word)));
-            }
+                push(out, (rest as u64) << 3 | u64::from(kind(word)));
+                1
+            })
+            .await;
+        push(&mut output.bytes, base.places.count() as u64);
+        output
+            .each(0..base.places.count(), |out, node| {
+                push(out, base.places.group(node) as u64);
+                1
+            })
+            .await;
+        for part in values {
+            output.end_step().await;
+            output.bytes.extend(part);
         }
-        push(&mut out, base.places.count() as u64);
-        for node in 0..base.places.count() {
-            push(&mut out, base.places.group(node) as u64);
+        swap(&mut output.bytes, &output.shared);
+    }
+
+    /// The same document without what edits left behind.
+    async fn rebuilt(self, output: &mut Output) -> Document {
+        const WITHIN: &str = "a document stays within what the reader accepts";
+        let mut reader = Reader::new();
+        let mut json = Vec::new();
+        let report = self.report.clone();
+        let mut pieces = self.into_json_pieces(&WriteOptions::default());
+        while pieces.next(&mut json, output.step) {
+            reader.push(&json).expect(WITHIN);
+            json.clear();
+            output.end_step().await;
         }
-        out.extend(values);
-        out
+        let mut document = reader.finish().expect(WITHIN);
+        document.report = report;
+        document
     }
 
     /// Reads what [`Document::to_image`] wrote. Damaged bytes give an error or a document with wrong content, but no panic. The [`limits`](crate::limits) hold here too.

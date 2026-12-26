@@ -58,7 +58,7 @@ mod write;
 pub use build::Reader;
 pub use change::{Change, EditError, Revision, Undo};
 pub use find::{Hits, WrongRevision};
-pub use image::{ImageError, ImageReader};
+pub use image::{ImageError, ImagePieces, ImageReader};
 pub use intern::set_hash_seed;
 pub use links::{Link, LinkKey, Target};
 pub use read::{Limit, ReadError};

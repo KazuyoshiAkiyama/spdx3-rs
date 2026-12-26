@@ -546,6 +546,7 @@ fn check_edited(document: &Document, model: &Model) {
         source(&Document::from_image(&document.to_image()).unwrap()),
         json
     );
+    check_image_pieces(document);
 }
 
 #[test]
@@ -865,8 +866,43 @@ fn an_image_gives_the_same_document() {
         assert_eq!(copy.report(), document.report(), "{name}");
         assert_eq!(copy.root_json(), document.root_json(), "{name}");
         assert_eq!(copy.to_image(), image, "{name}");
+        check_image_pieces(&document);
         check(&copy, &nodes_of(&bytes));
     }
+}
+
+/// `to_image` writes most documents of the tests in one or two steps.
+fn check_image_pieces(document: &Document) {
+    let expected = document.to_image();
+    for step in [1, 50] {
+        let mut dropped = document.clone().image_pieces(step);
+        let mut pieces = document.clone().image_pieces(step);
+        let mut image = b"before".to_vec();
+        let mut steps = 0;
+        while pieces.next(&mut image) {
+            steps += 1;
+            if steps % 2 == 0 {
+                dropped.next(&mut Vec::new());
+            }
+        }
+        assert!(image.strip_prefix(b"before") == Some(&expected[..]));
+        assert!(!pieces.next(&mut image));
+    }
+}
+
+#[test]
+fn a_step_of_an_image_is_short_inside_a_group_too() {
+    let nodes: Vec<_> = (0..1_000).map(|n| format!(r#"{{"a":"{n}"}}"#)).collect();
+    let mut pieces = graph(&nodes).image_pieces(10);
+    let mut image = Vec::new();
+    let mut steps = 0;
+    while pieces.next(&mut image) {
+        assert!(image.len() < 100, "{}", image.len());
+        image.clear();
+        steps += 1;
+    }
+    // Each node has a value, a string with its length, and the number of its group.
+    assert!(steps >= 400, "{steps}");
 }
 
 #[test]

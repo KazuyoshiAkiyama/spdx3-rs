@@ -12,7 +12,6 @@ use crate::limits::{ID_BYTES, NAME_BYTES, NAMES, NODES, PROPERTIES, TYPES, VALUE
 use crate::read::{Consumer, Event, Limit, Parser, ReadError};
 use crate::schema;
 use crate::store::*;
-use crate::write::WriteOptions;
 
 /// What a key says about the value under it.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -638,20 +637,5 @@ impl Document {
         let mut reader = Reader::new();
         reader.push(json)?;
         reader.finish()
-    }
-
-    /// The same document without what edits left behind.
-    pub(crate) fn rebuilt(&self) -> Document {
-        const WITHIN: &str = "a document stays within what the reader accepts";
-        let mut reader = Reader::new();
-        let mut json = Vec::new();
-        let mut pieces = self.clone().into_json_pieces(&WriteOptions::default());
-        while pieces.next(&mut json, 1 << 16) {
-            reader.push(&json).expect(WITHIN);
-            json.clear();
-        }
-        let mut document = reader.finish().expect(WITHIN);
-        document.report = self.report.clone();
-        document
     }
 }
