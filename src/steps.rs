@@ -9,7 +9,7 @@ use std::task::{Context, Poll, Waker};
 
 use crate::column::{Column, Packer};
 
-/// The work of a step. A number counts as 1, and so do 8 bytes of a string and 1 byte of JSON.
+/// The work of a step. A number counts as 1.
 pub const STEP: usize = 1 << 18;
 
 /// Ends a step.
@@ -30,7 +30,6 @@ pub fn next_step<T>(work: Pin<&mut (impl Future<Output = T> + ?Sized)>) -> Optio
     }
 }
 
-/// Does all steps.
 pub fn run<T>(work: impl Future<Output = T>) -> T {
     let mut work = pin!(work);
     loop {
@@ -40,11 +39,9 @@ pub fn run<T>(work: impl Future<Output = T>) -> T {
     }
 }
 
-/// How much work a step does.
+/// The work of a step, and what is left of it.
 pub struct Pace {
-    /// The work of a step.
     pub step: usize,
-    /// What is left of it in this step.
     left: usize,
 }
 

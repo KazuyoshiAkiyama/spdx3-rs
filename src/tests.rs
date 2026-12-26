@@ -968,8 +968,8 @@ fn a_step_of_an_image_is_short_inside_a_group_too() {
     let json = source(&document).len();
     document.apply(Change::new().append("{}").clone()).unwrap();
     let changed = steps(document);
-    // The JSON is read in steps too.
-    assert!(changed >= as_read + json / 10, "{changed}");
+    // The JSON is read in steps too, and so is what comes after its end.
+    assert!(changed >= as_read + json / 10 + 1_000, "{changed}");
 }
 
 #[test]

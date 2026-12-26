@@ -590,7 +590,7 @@ impl Reader {
         run(self.end(STEP))
     }
 
-    /// Does the work of [`Reader::finish`] in steps.
+    /// Like [`Reader::finish`], but in steps.
     ///
     /// Unstable: it can change before version 1.0.
     pub fn into_finish_steps(self) -> FinishSteps {
@@ -628,7 +628,7 @@ impl Reader {
     }
 }
 
-/// Does what [`Reader::finish`] does, but in steps, for a program that has other work on the same thread, such as a server.
+/// Does what [`Reader::finish`] does, but in steps, for a program that has other work on the same thread.
 ///
 /// Unstable: it can change before version 1.0.
 ///
@@ -650,7 +650,7 @@ impl Reader {
 pub struct FinishSteps(Pin<Box<dyn Future<Output = Result<Document, ReadError>> + Send>>);
 
 impl FinishSteps {
-    /// Does the next step. `None` means that more steps follow; the last one gives the document or the error. A step is short in a large document too, unless one node has millions of values.
+    /// Does the next step. `None` means that more steps follow; the last one gives the document or the error. A step is short in a large document too, unless the root or one node has millions of values, or the strings have gigabytes.
     ///
     /// # Panics
     ///

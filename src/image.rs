@@ -112,7 +112,7 @@ impl Strings {
     }
 }
 
-/// A step ends after the column with which it has read more numbers than this.
+/// How many numbers a step of the reader reads. In the values it goes on to the end of the column.
 const READ_STEP: usize = 1 << 21;
 
 fn swap(bytes: &mut Vec<u8>, shared: &Mutex<Vec<u8>>) {
@@ -201,7 +201,7 @@ pub struct ImagePieces {
 impl ImagePieces {
     /// Does the next step and appends the bytes that are ready to `out`. Often there are none, so look before you send a piece as a chunk of HTTP, where an empty one is the end. False if nothing was left.
     ///
-    /// A step is short in a large document too, unless one node has millions of values.
+    /// A step is short in a large document too, unless the root or one node has millions of values, or the strings have gigabytes.
     pub fn next(&mut self, out: &mut Vec<u8>) -> bool {
         let Some(writing) = &mut self.writing else {
             return false;
