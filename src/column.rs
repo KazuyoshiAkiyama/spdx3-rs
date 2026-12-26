@@ -296,10 +296,6 @@ impl Bits {
             .is_some_and(|word| word >> (at % 32) & 1 != 0)
     }
 
-    pub fn fill(&mut self, places: Range<usize>) {
-        places.for_each(|at| self.set(at));
-    }
-
     /// Which words of 32 places have one that is set.
     pub fn summary(&self) -> Bits {
         let mut summary = Bits::new(self.0.len());

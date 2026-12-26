@@ -474,10 +474,22 @@ pub fn check(document: &Document, nodes: &[Tree]) {
             .filter(|(values, _)| is_hit(values));
         let expected: Vec<_> = expected.map(|(_, &at)| at).collect();
         assert_eq!(found, expected, "{needle:?} in {document:?}: {nodes:?}");
-        for id in document.nodes().filter_map(|node| node.id()) {
-            let expected = id.to_string().to_lowercase().contains(&lower);
-            assert_eq!(hits.contains(document, id.id()).unwrap(), expected);
-            assert_eq!(document.text(id.id()).unwrap(), id);
+        // Every other node, twice, from the last to the first, and some that are removed or unknown.
+        let end = numbers.last().map_or(0, |&at| u32::from(at)) + 3;
+        let some = (0..end).rev().filter(|at| at % 2 == 0).map(NodeId::from);
+        let hits_in = document.find_in(needle, some.clone().chain(some));
+        let found = hits_in.nodes(document).unwrap().map(|node| node.at());
+        let expected = expected.into_iter().filter(|&at| u32::from(at) % 2 == 0);
+        assert!(found.eq(expected), "{needle:?} in {document:?}: {nodes:?}");
+        let texts = document.nodes().flat_map(|node| node.object().iter());
+        for text in texts.filter_map(|(_, value)| value.as_text()) {
+            let expected = text.to_string().to_lowercase().contains(&lower);
+            assert_eq!(hits.contains(document, text.id()).unwrap(), expected);
+            assert_eq!(hits_in.contains(document, text.id()).unwrap(), expected);
+            assert_eq!(document.text(text.id()).unwrap(), text);
+        }
+        for hits in [&hits, &hits_in] {
+            assert!(!hits.contains(document, 0x1fff_ffff.into()).unwrap());
         }
     }
 }

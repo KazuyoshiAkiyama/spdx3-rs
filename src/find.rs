@@ -13,7 +13,7 @@ use crate::column::Bits;
 use crate::store::*;
 use crate::value::{Node, NodeId, TextId};
 
-/// What [`Document::find`] found. It belongs to one state of the document.
+/// What [`Document::find`] or [`Document::find_in`] found. It belongs to one state of the document.
 ///
 /// ```
 /// use spdx3_rs::{Change, Document};
@@ -31,9 +31,18 @@ use crate::value::{Node, NodeId, TextId};
 /// ```
 pub struct Hits {
     revision: Revision,
-    texts: Bits,
-    ids: Bits,
+    strings: Matches,
     nodes: Vec<u32>,
+}
+
+/// Which strings hold the text.
+enum Matches {
+    Found {
+        texts: Bits,
+        ids: Bits,
+    },
+    /// Each is tested when it is asked for. The text is in lower case.
+    Tested(String),
 }
 
 /// The document is not in the state that a value was made for.
@@ -66,20 +75,27 @@ impl Hits {
     /// Unstable: it can change before version 1.0.
     pub fn contains(&self, document: &Document, text: TextId) -> Result<bool, WrongRevision> {
         self.check(document)?;
-        Ok(self.has(document.current_word(text.into())))
+        Ok(document.text(text).is_some() && self.strings.has(document, text.into()))
     }
 
     fn check(&self, document: &Document) -> Result<(), WrongRevision> {
         let is_same = self.revision == document.revision();
         is_same.then_some(()).ok_or(WrongRevision)
     }
+}
 
+impl Matches {
     #[inline(always)]
-    fn has(&self, word: u32) -> bool {
-        match kind(word) {
-            TEXT | LITERAL => self.texts.has(payload(word)),
-            ID => self.ids.has(payload(word)),
-            _ => false,
+    fn has(&self, document: &Document, word: u32) -> bool {
+        let word = document.current_word(word);
+        match self {
+            _ if !is_leaf(word) => false,
+            Matches::Found { ids, .. } if kind(word) == ID => ids.has(payload(word)),
+            Matches::Found { texts, .. } => texts.has(payload(word)),
+            Matches::Tested(needle) => match document.parts(word) {
+                (text, "") | ("", text) => holds_text(text, needle),
+                (start, end) => holds_text(&[start, end].concat(), needle),
+            },
         }
     }
 }
@@ -135,6 +151,18 @@ fn each_wide(strings: &Strings, mut visit: impl FnMut(usize)) {
     }
 }
 
+/// Whether a string holds the needle, which is in lower case.
+fn holds_text(text: &str, needle: &str) -> bool {
+    let is_in = |text: &str| {
+        needle.is_empty() || find_text(text.as_bytes(), 0, needle.as_bytes()).is_some()
+    };
+    if text.is_ascii() {
+        is_in(text)
+    } else {
+        is_in(&text.to_lowercase())
+    }
+}
+
 /// Calls `hit` for each string that holds the needle, with ASCII letters equal in both cases.
 fn scan(strings: &Strings, needle: &str, mut hit: impl FnMut(usize)) {
     let (bytes, starts) = (strings.text.as_bytes(), &strings.starts);
@@ -167,42 +195,76 @@ impl Document {
     pub fn find(&self, text: &str) -> Hits {
         let needle = text.to_lowercase();
         let base = &self.base;
-        let mut hits = Hits {
-            revision: self.revision(),
-            texts: Bits::new(base.texts.count + self.more_texts.len()),
-            ids: Bits::new(self.id_count()),
-            nodes: Vec::new(),
-        };
         if needle.is_empty() {
-            hits.texts.fill(0..base.texts.count + self.more_texts.len());
-            hits.ids.fill(0..self.id_count());
-            hits.nodes = self.nodes().map(|node| node.at().into()).collect();
-            return hits;
+            return self.find_in(text, self.nodes().map(|node| node.at()));
         }
-        scan(&base.texts, &needle, |text| hits.texts.set(text));
-        self.find_ids(&needle, &mut hits.ids);
+        let mut texts = Bits::new(base.texts.count + self.more_texts.len());
+        let mut ids = Bits::new(self.id_count());
+        scan(&base.texts, &needle, |text| texts.set(text));
+        self.find_ids(&needle, &mut ids);
         let lowered = self.lowered.get_or_init(|| Arc::new(Lowered::new(base)));
         let holds = |text: &str| find_text(text.as_bytes(), 0, needle.as_bytes()).is_some();
         for (word, _) in lowered.0.iter().filter(|(_, text)| holds(text)) {
             match kind(*word) {
-                ID => hits.ids.set(payload(*word)),
-                _ => hits.texts.set(payload(*word)),
+                ID => ids.set(payload(*word)),
+                _ => texts.set(payload(*word)),
             }
         }
         for (more, first, bits) in [
-            (&self.more_texts, base.texts.count, &mut hits.texts),
-            (&self.more_ids, base.tails.count, &mut hits.ids),
+            (&self.more_texts, base.texts.count, &mut texts),
+            (&self.more_ids, base.tails.count, &mut ids),
         ] {
             for (at, _) in (first..)
                 .zip(more)
-                .filter(|(_, text)| holds(&text.to_lowercase()))
+                .filter(|(_, text)| holds_text(text, &needle))
             {
                 bits.set(at);
             }
         }
-        self.move_hits(&mut hits.ids);
-        hits.nodes = self.nodes_with(&hits);
-        hits
+        self.move_hits(&mut ids);
+        let mut nodes = self.nodes_with(&texts, &ids);
+        let strings = Matches::Found { texts, ids };
+        self.set_edited(&mut nodes, |top| self.holds(top, &strings));
+        Hits {
+            revision: self.revision(),
+            strings,
+            nodes: nodes.list(),
+        }
+    }
+
+    /// Finds the same as [`Document::find`], but only among the given nodes, and reads only their values.
+    ///
+    /// The time grows with the number of values of these nodes, so for most nodes of a large document `find` is faster.
+    /// The order of the nodes does not matter. One that is given twice is found once, and one that the document does not have is not found.
+    /// [`Hits::contains`] answers for all strings of the document, and reads the string each time.
+    ///
+    /// ```
+    /// # use spdx3_rs::Document;
+    /// # let json = br#"{"@graph": [{"type": "Person", "name": "Ann"}, {"type": "Tool", "name": "an"}, {"type": "Person", "name": "Bo"}]}"#;
+    /// # let document = Document::from_slice(json)?;
+    /// let people = document.of_class("Person").map(|node| node.at());
+    /// let hits = document.find_in("AN", people);
+    /// assert_eq!(hits.nodes(&document)?.count(), 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn find_in(&self, text: &str, nodes: impl IntoIterator<Item = NodeId>) -> Hits {
+        let needle = text.to_lowercase();
+        // An empty text is also in a node without values.
+        let is_empty = needle.is_empty();
+        let strings = Matches::Tested(needle);
+        let mut found = Bits::new(self.node_count as usize);
+        for NodeId(node) in nodes {
+            if let Some(top) = self.top(node)
+                && (is_empty || self.holds(top, &strings))
+            {
+                found.set(node as usize);
+            }
+        }
+        Hits {
+            revision: self.revision(),
+            strings,
+            nodes: found.list(),
+        }
     }
 
     /// Gives each renamed id the bit of the id that took its place.
@@ -266,28 +328,28 @@ impl Document {
         }
     }
 
-    fn nodes_with(&self, hits: &Hits) -> Vec<u32> {
+    /// The nodes with such a value, where an edited node can be wrong.
+    fn nodes_with(&self, texts: &Bits, ids: &Bits) -> Bits {
         let base = &self.base;
         let mut found = Bits::new(self.node_count as usize);
-        let (texts, ids) = (hits.texts.summary(), hits.ids.summary());
+        let (some_text, some_id) = (texts.summary(), ids.summary());
         for (group, top) in base.groups.iter().enumerate() {
             for (kind, places) in self.columns(top) {
                 let (bits, summary) = match kind {
-                    ID => (&hits.ids, &ids),
-                    _ => (&hits.texts, &texts),
+                    ID => (ids, &some_id),
+                    _ => (texts, &some_text),
                 };
                 let members = base.places.range(group);
                 self.column_hits(places.start, members, bits, summary, &mut found);
             }
         }
-        self.set_edited(&mut found, |top| self.holds(top, hits));
-        found.list()
+        found
     }
 
     /// Whether a value inside of an object or array is a hit.
-    fn holds(&self, at: Spot, hits: &Hits) -> bool {
+    fn holds(&self, at: Spot, strings: &Matches) -> bool {
         self.children(at)
-            .any(|(_, value)| hits.has(self.word(value)) || self.holds(value, hits))
+            .any(|(_, value)| strings.has(self, self.word(value)) || self.holds(value, strings))
     }
 
     /// `members` are the places of the nodes in `Places::members`, and their values start at `from`.
