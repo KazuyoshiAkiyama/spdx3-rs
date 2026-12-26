@@ -3,7 +3,6 @@
 
 //! Writes values as JSON.
 
-use std::collections::BTreeMap;
 use std::io;
 
 use crate::block;
@@ -70,8 +69,8 @@ struct Progress {
     position: usize,
     /// The root from the end of its `@graph` on.
     behind: Vec<u8>,
-    /// The place of a pattern -> its template.
-    templates: BTreeMap<u32, Template>,
+    /// By group.
+    templates: Vec<Option<Template>>,
     /// The bytes that `templates` holds.
     template_bytes: usize,
 }
@@ -82,7 +81,7 @@ impl Progress {
             options: options.clone(),
             position: 0,
             behind: Vec::new(),
-            templates: BTreeMap::new(),
+            templates: Vec::new(),
             template_bytes: 0,
         }
     }
@@ -111,10 +110,11 @@ impl Progress {
                     self.templates.clear();
                     self.template_bytes = 0;
                 }
-                let template = self.templates.entry(top.slot);
-                template
-                    .or_insert_with(|| {
-                        let group = document.base.places.group(node.at().0 as usize);
+                self.templates
+                    .resize_with(document.base.groups.len(), || None);
+                let group = document.base.places.group(node.at().0 as usize);
+                self.templates[group]
+                    .get_or_insert_with(|| {
                         let template = Template::new(document, group, options, depth);
                         self.template_bytes += template.size();
                         template
@@ -411,7 +411,12 @@ mod tests {
         let mut progress = Progress::new(&options);
         let mut out = Vec::new();
         while progress.next(&document, &mut out, 1) {
-            let held: usize = progress.templates.values().map(Template::size).sum();
+            let held: usize = progress
+                .templates
+                .iter()
+                .flatten()
+                .map(Template::size)
+                .sum();
             assert!(held < TEMPLATE_BYTES + (2 << 20), "{held}");
         }
         assert!(out.len() > 5 * TEMPLATE_BYTES);
