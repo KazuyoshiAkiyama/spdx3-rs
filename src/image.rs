@@ -242,36 +242,6 @@ impl<'a> Input<'a> {
         Ok(*last)
     }
 
-    /// Passes over at most `most` zeros, each of which `push_near` wrote for a number that is the same again.
-    #[inline(always)]
-    fn zeros(&mut self, most: usize) -> usize {
-        let next = &self.0[..most.min(self.0.len())];
-        let zeros = next.iter().position(|&byte| byte != 0);
-        let count = zeros.unwrap_or(next.len());
-        self.0 = &self.0[count..];
-        count
-    }
-
-    /// Numbers below `end` for the rows of a column.
-    fn column(
-        &mut self,
-        rows: usize,
-        end: usize,
-        values: &mut Packer,
-        mut visit: impl FnMut(usize),
-    ) -> Read<()> {
-        let mut last = 0;
-        let mut left = rows;
-        while left > 0 {
-            let code = self.near(&mut last, end)?;
-            let same = 1 + self.zeros(left - 1);
-            values.push_same(code, same);
-            left -= same;
-            visit(code as usize);
-        }
-        Ok(())
-    }
-
     fn take(&mut self, length: usize) -> Read<&'a [u8]> {
         let (taken, rest) = self.0.split_at_checked(length).ok_or(ImageError::Damaged)?;
         self.0 = rest;
@@ -535,13 +505,16 @@ impl Document {
                 check(rows as usize <= input.0.len())?;
                 first += rows;
                 let end = if leaf == ID { tails.count } else { texts.count };
-                input.column(rows as usize, end, &mut values, |code| {
+                let mut last = 0;
+                for _ in 0..rows {
+                    let code = input.near(&mut last, end)?;
+                    values.push(code);
                     if leaf == LITERAL {
-                        literals.set(code);
+                        literals.set(code as usize);
                     } else if is_own_id {
-                        own_ids.set(code);
+                        own_ids.set(code as usize);
                     }
-                })?;
+                }
                 since_pause += rows as usize;
                 if since_pause > STEP {
                     since_pause = 0;
