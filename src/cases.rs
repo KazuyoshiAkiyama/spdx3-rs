@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 
 pub struct Case {
     pub input: String,
-    /// What JavaScript writes for it without an indent and with 2 spaces, or None if `JSON.parse` refuses it.
+    /// What JavaScript writes for it without an indent and with 2 spaces, or None if `JSON.parse` refuses it or a name is repeated.
     pub written: Option<[String; 2]>,
+    /// An object has a name twice.
+    pub repeats: bool,
 }
 
 fn tests() -> PathBuf {
@@ -19,13 +21,11 @@ fn tests() -> PathBuf {
 pub fn cases() -> Vec<Case> {
     let text = std::fs::read_to_string(tests().join("stringify.txt")).unwrap();
     let parts = |record: &str| {
-        let mut parts = record.splitn(3, '\n').map(str::to_string);
+        let parts: Vec<_> = record.splitn(3, '\n').map(str::to_string).collect();
         Case {
-            input: parts.next().unwrap(),
-            written: parts
-                .next()
-                .zip(parts.next())
-                .map(|(compact, indented)| [compact, indented]),
+            input: parts[0].clone(),
+            written: parts[1..].to_vec().try_into().ok(),
+            repeats: parts.get(1).is_some_and(|part| part == "repeated name"),
         }
     };
     text.strip_suffix('\n')

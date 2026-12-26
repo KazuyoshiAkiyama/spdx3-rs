@@ -29,9 +29,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 What you can rely on:
 
-- A document that is read and written keeps its order, its numbers as they are spelled, and properties that SPDX does not define. White space is not kept. Of a repeated key, only the last value stays, and `ReadReport` counts the others; in the root, a repeated key is an error.
+- A document that is read and written keeps its order, its numbers as they are spelled, and properties that SPDX does not define. White space is not kept.
 - A change is made whole or not at all, and can be undone.
-- Input that is not a document gives an error. So does one that is past a limit, for example more than 64 levels of nesting: the module `limits` lists all, which hold for changes too. `Reader::max_bytes` sets one for the size of the input. On `wasm32-unknown-unknown`, call `set_hash_seed` with a random number first, or a prepared document can take very long to read.
+- Input that is not a document gives an error, and so does an object with two properties of one name. So does input that is past a limit, for example more than 64 levels of nesting: the module `limits` lists all, which hold for changes too. `Reader::max_bytes` sets one for the size of the input. On `wasm32-unknown-unknown`, call `set_hash_seed` with a random number first, or a prepared document can take very long to read.
 
 The library does not validate documents, convert other formats, read SPDX 2 documents, or process JSON-LD in general: it does not expand short ids or apply other contexts. To get a value as a type of your own, give the text of `Value` to a JSON library, for example `serde_json::from_str(&value.to_string())`. A JSON library can refuse numbers past its range and halves of characters.
 

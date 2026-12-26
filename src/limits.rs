@@ -24,7 +24,7 @@ pub const NAME_BYTES: usize = 1 << 10;
 /// Characters of one number, as it is written.
 pub const NUMBER_CHARS: usize = 64;
 
-/// Properties of one object, the root included. A repeated one counts each time.
+/// Properties of one object, the root included.
 ///
 /// This also refuses a document whose `@context` is the official context as an object, which has 257 terms. SPDX 3.0.1 and its JSON schema ask for the URL of the context there.
 pub const PROPERTIES: usize = 256;

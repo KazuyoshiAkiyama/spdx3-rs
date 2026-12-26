@@ -13,7 +13,7 @@ use crate::limits::{ID_BYTES, NAME_BYTES, NAMES, NODES, PROPERTIES, VALUES};
 use crate::read::{Consumer, Event, Limit, Parser, ReadError};
 use crate::schema;
 use crate::store::*;
-use crate::write::{JsonForm, WriteOptions, array_index, key_order};
+use crate::write::WriteOptions;
 
 /// What a key says about the value under it.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -40,13 +40,6 @@ pub struct Keys {
     /// The names with a lone surrogate, which `str` cannot hold.
     lossy: BTreeMap<u32, String>,
     shapes: Interner,
-    facts: Vec<ShapeFacts>,
-}
-
-#[derive(Clone, Copy)]
-struct ShapeFacts {
-    repeats: bool,
-    has_index: bool,
 }
 
 impl Keys {
@@ -56,7 +49,6 @@ impl Keys {
             roles: Vec::new(),
             lossy: BTreeMap::new(),
             shapes: Interner::new(),
-            facts: Vec::new(),
         }
     }
 
@@ -116,19 +108,7 @@ impl Keys {
         if keys.len() > 4 * PROPERTIES {
             return Err(Limit::Properties);
         }
-        let shape = self.shapes.code(keys, 0)?;
-        if shape as usize == self.facts.len() {
-            let mut keys: Vec<_> = keys_of(keys).collect();
-            let has_index = keys
-                .iter()
-                .any(|&key| array_index(self.bytes(key)).is_some());
-            keys.sort_unstable();
-            self.facts.push(ShapeFacts {
-                repeats: keys.windows(2).any(|pair| pair[0] == pair[1]),
-                has_index,
-            });
-        }
-        Ok(shape)
+        self.shapes.code(keys, 0)
     }
 
     pub fn truncate(&mut self, names: usize, shapes: usize) {
@@ -136,7 +116,6 @@ impl Keys {
         self.roles.truncate(names);
         self.lossy.split_off(&(names as u32));
         self.shapes.truncate(shapes);
-        self.facts.truncate(shapes);
     }
 
     pub fn shape_count(&self) -> usize {
@@ -146,19 +125,9 @@ impl Keys {
     pub fn of_shape(&self, shape: usize) -> &[u8] {
         self.shapes.text(shape as u32)
     }
-
-    /// Some key is there twice.
-    pub fn repeats(&self, shape: usize) -> bool {
-        self.facts[shape].repeats
-    }
-
-    /// Some key is an array index, which JavaScript lists first.
-    pub fn has_index(&self, shape: usize) -> bool {
-        self.facts[shape].has_index
-    }
 }
 
-pub fn keys_of(shape: &[u8]) -> impl ExactSizeIterator<Item = u32> {
+pub fn keys_of(shape: &[u8]) -> impl ExactSizeIterator<Item = u32> + DoubleEndedIterator {
     shape
         .as_chunks()
         .0
@@ -183,8 +152,6 @@ pub struct Cells {
     keys: Vec<u8>,
     /// What the last key says about the values after it.
     role: Role,
-    /// Some object has a key twice.
-    repeats: bool,
 }
 
 struct Open {
@@ -210,7 +177,27 @@ impl Cells {
     }
 
     /// Whether the value is whole after this event.
-    pub fn event(&mut self, event: Event<'_>, codes: &mut impl Codes) -> Result<bool, Limit> {
+    pub fn event(
+        &mut self,
+        event: Event<'_>,
+        offset: u64,
+        codes: &mut impl Codes,
+    ) -> Result<bool, ReadError> {
+        let is_whole = self.add(event, codes).map_err(|limit| limit.at(offset))?;
+        if matches!(event, Event::Key(_)) && self.repeats_last_key() {
+            return Err(ReadError::RepeatedName { offset });
+        }
+        Ok(is_whole)
+    }
+
+    fn repeats_last_key(&self) -> bool {
+        let from = self.open.last().and_then(|open| open.keys);
+        let mut keys = keys_of(&self.keys[from.unwrap_or_default()..]);
+        let last = keys.next_back();
+        keys.any(|key| Some(key) == last)
+    }
+
+    fn add(&mut self, event: Event<'_>, codes: &mut impl Codes) -> Result<bool, Limit> {
         if self.cells.len() > VALUES {
             return Err(Limit::Values);
         }
@@ -236,7 +223,6 @@ impl Cells {
                     Some(from) => {
                         let shape = codes.keys().shape(&self.keys[from..])?;
                         self.keys.truncate(from);
-                        self.repeats |= codes.keys().repeats(shape as usize);
                         cell(OBJECT, shape)
                     }
                 };
@@ -280,49 +266,6 @@ impl Cells {
         if let Some(open) = self.open.last_mut() {
             open.items += 1;
         }
-    }
-
-    /// Of a repeated key only the last value stays, at the place of the first. Gives the number of values that went.
-    pub fn drop_repeats(&mut self, keys: &mut Keys) -> Result<u64, Limit> {
-        if !std::mem::take(&mut self.repeats) {
-            return Ok(0);
-        }
-        let from = std::mem::take(&mut self.cells);
-        self.copy_without_repeats(&from, 0, keys)
-    }
-
-    fn copy_without_repeats(
-        &mut self,
-        from: &[u32],
-        at: usize,
-        keys: &mut Keys,
-    ) -> Result<u64, Limit> {
-        let mut word = from[at];
-        if !is_container(word) {
-            self.cells.push(word);
-            return Ok(0);
-        }
-        let (mut values, mut next) = (Vec::new(), at + 2);
-        while next < after(from, at) {
-            values.push(next);
-            next = after(from, next);
-        }
-        let mut dropped = 0;
-        if kind(word) == OBJECT && keys.repeats(payload(word)) {
-            let shape = keys.of_shape(payload(word)).as_chunks::<4>().0.to_vec();
-            let order = key_order(&shape, JsonForm::Source);
-            dropped = (shape.len() - order.len()) as u64;
-            values = order.iter().map(|&at| values[at]).collect();
-            let shape: Vec<_> = order.iter().map(|&at| shape[at]).collect();
-            word = cell(OBJECT, keys.shape(shape.as_flattened())?);
-        }
-        let start = self.cells.len();
-        self.cells.extend([word, 0]);
-        for at in values {
-            dropped += self.copy_without_repeats(from, at, keys)?;
-        }
-        self.cells[start + 1] = (self.cells.len() - start) as u32;
-        Ok(dropped)
     }
 }
 
@@ -370,7 +313,6 @@ struct Builder {
     leaves: Vec<u32>,
     /// The cells of all nodes.
     cells: usize,
-    repeated_keys: u64,
 }
 
 impl Builder {
@@ -390,15 +332,13 @@ impl Builder {
             group_of: Vec::new(),
             leaves: Vec::new(),
             cells: 0,
-            repeated_keys: 0,
         }
     }
 
     /// Takes the events of nodes, one node after the other.
-    fn event(&mut self, event: Event<'_>) -> Result<(), Limit> {
-        if self.value.event(event, &mut self.codes)? {
-            self.repeated_keys += self.value.drop_repeats(&mut self.codes.keys)?;
-            self.add_node()?;
+    fn event(&mut self, event: Event<'_>, offset: u64) -> Result<(), ReadError> {
+        if self.value.event(event, offset, &mut self.codes)? {
+            self.add_node().map_err(|limit| limit.at(offset))?;
             self.value.cells.clear();
         }
         Ok(())
@@ -538,7 +478,6 @@ impl RootBuilder {
 
 impl Consumer for RootBuilder {
     fn event(&mut self, event: Event<'_>, offset: u64) -> Result<(), ReadError> {
-        let past = |limit| ReadError::TooLarge { limit, offset };
         match (self.at, event) {
             (At::Start, Event::StartObject) => self.at = At::Root,
             (At::Start, _) => return Err(ReadError::RootNotObject),
@@ -556,12 +495,12 @@ impl Consumer for RootBuilder {
             }
             (At::GraphKey, _) => return Err(ReadError::GraphNotArray),
             (At::Graph, event) if self.nodes.value.depth() > 0 => {
-                return self.nodes.event(event).map_err(past);
+                return self.nodes.event(event, offset);
             }
             (At::Graph, Event::StartObject) if self.nodes.group_of.len() == NODES => {
-                return Err(past(Limit::Nodes));
+                return Err(Limit::Nodes.at(offset));
             }
-            (At::Graph, Event::StartObject) => return self.nodes.event(event).map_err(past),
+            (At::Graph, Event::StartObject) => return self.nodes.event(event, offset),
             (At::Graph, Event::EndArray) => {
                 self.at = At::Root;
                 self.swap_keys();
@@ -571,18 +510,11 @@ impl Consumer for RootBuilder {
                 return Err(ReadError::NodeNotObject { position });
             }
         }
-        if event == Event::EndObject && self.root.value.depth() == 1 {
-            let keys = &self.root.value.keys;
-            let mut keys: Vec<_> = keys_of(keys).collect();
-            keys.sort_unstable();
-            if keys.windows(2).any(|pair| pair[0] == pair[1]) {
-                return Err(ReadError::RepeatedRootKey);
-            }
-            if !self.has_graph && !self.has_type {
-                return Err(ReadError::NoGraphOrType);
-            }
+        let is_end = event == Event::EndObject && self.root.value.depth() == 1;
+        if is_end && !self.has_graph && !self.has_type {
+            return Err(ReadError::NoGraphOrType);
         }
-        self.root.event(event).map_err(past)
+        self.root.event(event, offset)
     }
 }
 
@@ -647,10 +579,7 @@ impl Reader {
         }
         self.bytes += chunk.len() as u64;
         let read = if self.bytes > self.max_bytes {
-            Err(ReadError::TooLarge {
-                limit: Limit::InputBytes,
-                offset: self.max_bytes,
-            })
+            Err(Limit::InputBytes.at(self.max_bytes))
         } else {
             self.parser.push(chunk, &mut self.builder)
         };
@@ -668,7 +597,6 @@ impl Reader {
             has_graph,
             ..
         } = self.builder;
-        let repeated_keys = root.repeated_keys + nodes.repeated_keys;
         let mut document = root.finish();
         if has_graph {
             nodes.codes.keys = document.keys.clone();
@@ -679,7 +607,6 @@ impl Reader {
         document.report = ReadReport {
             replaced_utf8: counts.replaced_utf8,
             inexact_numbers: counts.inexact_numbers,
-            repeated_keys,
             standard_context: document.has_standard_context(),
         };
         Ok(document)

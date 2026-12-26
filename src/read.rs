@@ -27,8 +27,11 @@ pub enum ReadError {
     GraphNotArray,
     /// The root has neither `@graph` nor `type`.
     NoGraphOrType,
-    /// The root has a key twice.
-    RepeatedRootKey,
+    /// An object has two properties with one name.
+    RepeatedName {
+        /// The place in bytes of the second one.
+        offset: u64,
+    },
     /// An item of `@graph` is not an object.
     NodeNotObject {
         /// The place of the item in `@graph`, from 0 on.
@@ -75,6 +78,15 @@ pub enum Limit {
     Values,
 }
 
+impl Limit {
+    pub(crate) fn at(self, offset: u64) -> ReadError {
+        ReadError::TooLarge {
+            limit: self,
+            offset,
+        }
+    }
+}
+
 impl fmt::Display for Limit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (most, of) = match self {
@@ -103,7 +115,9 @@ impl fmt::Display for ReadError {
             ReadError::RootNotObject => f.write_str("the JSON value is not an object"),
             ReadError::GraphNotArray => f.write_str("@graph is not an array"),
             ReadError::NoGraphOrType => f.write_str("the root has neither @graph nor type"),
-            ReadError::RepeatedRootKey => f.write_str("the root has a key twice"),
+            ReadError::RepeatedName { offset } => {
+                write!(f, "an object has a property twice, at byte {offset}")
+            }
             ReadError::NodeNotObject { position } => {
                 write!(f, "item {position} of @graph is not an object")
             }
@@ -154,7 +168,7 @@ pub trait Consumer {
 pub struct Counts {
     /// Bytes that are not UTF-8 became U+FFFD.
     pub replaced_utf8: bool,
-    /// Numbers whose value an `f64` does not keep, those under repeated keys included.
+    /// Numbers whose value an `f64` does not keep.
     pub inexact_numbers: u64,
 }
 
@@ -192,8 +206,7 @@ impl Token {
 
     fn check(&self, length: u64, limit: Limit, most: usize) -> Result<(), ReadError> {
         if length > most as u64 {
-            let offset = self.start;
-            return Err(ReadError::TooLarge { limit, offset });
+            return Err(limit.at(self.start));
         }
         Ok(())
     }
@@ -290,8 +303,7 @@ impl Parser {
                 }
                 (Next::Value | Next::ValueOrEnd, b'{' | b'[') => {
                     if self.depth + self.open.len() == DEPTH {
-                        let limit = Limit::Depth;
-                        return Err(ReadError::TooLarge { limit, offset });
+                        return Err(Limit::Depth.at(offset));
                     }
                     let (close, next, event) = if byte == b'{' {
                         (b'}', Next::KeyOrEnd, Event::StartObject)
@@ -581,7 +593,8 @@ mod tests {
         let mut refused = 0;
         for case in cases() {
             let outcome = read_whole(case.input.as_bytes());
-            assert_eq!(outcome.is_ok(), case.written.is_some(), "{}", case.input);
+            let accepted = case.repeats || case.written.is_some();
+            assert_eq!(outcome.is_ok(), accepted, "{}", case.input);
             refused += u32::from(outcome.is_err());
         }
         assert!((100..500).contains(&refused));

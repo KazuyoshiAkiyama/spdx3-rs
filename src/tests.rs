@@ -81,7 +81,19 @@ fn strings_that_are_equal_in_each_block_only_are_written_as_they_are() {
 /// Each case stands in a node, in the root, and as the root.
 #[test]
 fn the_javascript_form_is_that_of_json_stringify_everywhere() {
-    for case in cases().iter().filter(|case| case.written.is_some()) {
+    let cases = cases();
+    let (repeated, others): (Vec<_>, Vec<_>) = cases.iter().partition(|case| case.repeats);
+    assert!(repeated.len() > 20);
+    for case in repeated {
+        for json in [
+            format!(r#"{{"type":{}}}"#, case.input),
+            format!(r#"{{"@graph":[{{"a":{}}}]}}"#, case.input),
+        ] {
+            let error = Document::from_slice(json.as_bytes()).unwrap_err();
+            assert!(matches!(error, ReadError::RepeatedName { .. }), "{json}");
+        }
+    }
+    for case in others.iter().filter(|case| case.written.is_some()) {
         let value = &case.input;
         for json in [
             format!(r#"{{"9":{value},"@graph":[{{"a":{value},"3":[{value}]}},{{"a":1}}],"0":1}}"#),
@@ -183,11 +195,6 @@ fn what_is_no_document_is_an_error() {
             r#"{"@graph":[{},[{}]]}"#,
             ReadError::NodeNotObject { position: 1 },
         ),
-        (r#"{"@graph":[],"@graph":[]}"#, ReadError::RepeatedRootKey),
-        (
-            r#"{"a":{"a":1},"@graph":[],"a":1}"#,
-            ReadError::RepeatedRootKey,
-        ),
         (r#"{"@graph":[]"#, ReadError::Syntax { offset: 12 }),
         (r#"{"@graph":[]}}"#, ReadError::Syntax { offset: 13 }),
     ] {
@@ -213,19 +220,110 @@ fn what_is_no_document_is_an_error() {
     assert!(matches!(Document::read(Broken), Err(ReadError::Io(_))));
 }
 
+/// The places where an object can have a name twice, each with the text up to the second one and the text after its value.
+const OBJECTS: [(&str, &str); 7] = [
+    (r#"{"@graph":[{"a":1,"#, "}]}"),
+    (
+        r#"{"@graph":[{},{"b":[1,{"c":{"a":1,"b":{"a":1},"#,
+        "}}]}]}",
+    ),
+    (r#"{"a":1,"@graph":[],"#, "}"),
+    (r#"{"@graph":[],"x":[{"a":1,"#, "}]}"),
+    (r#"{"@context":{"a":1,"#, r#"},"@graph":[]}"#),
+    (r#"{"type":"Bom","a":1,"#, "}"),
+    (r#"{"type":"Bom","@context":[{"a":1,"#, "}]}"),
+];
+
+fn read_in_pieces(json: &str, length: usize) -> Result<Document, ReadError> {
+    let mut reader = Reader::new();
+    let mut pieces = json.as_bytes().chunks(length);
+    pieces.try_for_each(|piece| reader.push(piece))?;
+    reader.finish()
+}
+
+#[test]
+fn a_repeated_name_is_an_error_with_its_place() {
+    let mut cases = vec![(
+        r#"{"@graph":[],"#.to_string(),
+        r#""@graph":[]}"#.to_string(),
+    )];
+    for (before, after) in OBJECTS {
+        for name in ["a", "\\u0061"] {
+            cases.push((before.into(), format!(r#""{name}":2{after}"#)));
+        }
+        read(&format!(r#"{before}"other":2{after}"#));
+    }
+    for (before, after) in cases {
+        let json = [&*before, &*after].concat();
+        let offset = before.len() as u64;
+        for length in [json.len(), 7, 1] {
+            let error = read_in_pieces(&json, length).unwrap_err();
+            assert_eq!(error, ReadError::RepeatedName { offset }, "{json}");
+        }
+    }
+}
+
+#[test]
+fn a_change_refuses_a_repeated_name() {
+    type Edit = fn(&mut Change, NodeId, &str);
+    let edits: [(Edit, &str, &str); 6] = [
+        (|change, at, json| _ = change.set(at, "x", json), "", ""),
+        (|change, at, json| _ = change.insert(at, "x", json), "", ""),
+        (|change, at, json| _ = change.replace(at, json), "", ""),
+        (|change, _, json| _ = change.append(json), "", ""),
+        (
+            |change, _, json| _ = change.root(json),
+            "",
+            r#","@graph":[]"#,
+        ),
+        (
+            |change, at, json| _ = change.replace(at, json),
+            r#""x":{"#,
+            "}",
+        ),
+    ];
+    for (edit, before, after) in edits {
+        for (repeated, second) in [(true, "a"), (false, "b")] {
+            let mut document = graph(&["{}"]);
+            let start = format!(r#"{{{before}"a":1,"#);
+            let json = format!(r#"{start}"{second}":2{after}}}"#);
+            let mut change = Change::new();
+            change.append("{}");
+            edit(&mut change, NodeId::from(0), &json);
+            match document.apply(change) {
+                Ok(_) => assert!(!repeated, "{json}"),
+                Err(EditError::Json { operation, error }) => {
+                    let offset = start.len() as u64;
+                    assert!(repeated && operation == 1, "{json}");
+                    assert_eq!(error, ReadError::RepeatedName { offset });
+                    assert_eq!(source(&document), r#"{"@graph":[{}]}"#);
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn an_image_with_a_repeated_name_is_damaged() {
+    let mut image = graph(&[r#"{"a":1,"b":2}"#]).to_image();
+    // The list of the names 1 and 2.
+    let at = image.windows(3).position(|part| part == [2, 1, 2]).unwrap();
+    image[at + 2] = 1;
+    let error = Document::from_image(&image).unwrap_err();
+    assert_eq!(error, ImageError::Damaged);
+}
+
 #[test]
 fn the_report_tells_what_was_lost() {
     let json = b"{\"@context\":\"https://spdx.org/rdf/3.0.1/spdx-context.jsonld\",\"@graph\":[\
-        {\"a\":1,\"b\":{\"c\":1,\"c\":[2,{\"d\":0,\"d\":0,\"d\":3}]},\"a\":\"\xff\"},{\"x\":1e400}]}";
+        {\"a\":\"\xff\"},{\"x\":1e400}]}";
     let document = Document::from_slice(json).unwrap();
     let report = document.report();
-    assert_eq!((report.repeated_keys, report.inexact_numbers), (4, 1));
+    assert_eq!(report.inexact_numbers, 1);
     assert!(report.replaced_utf8 && report.standard_context);
     let first = document.nth(0).unwrap().object();
-    assert_eq!(
-        first.to_string(),
-        "{\"a\":\"\u{fffd}\",\"b\":{\"c\":[2,{\"d\":3}]}}"
-    );
+    assert_eq!(first.to_string(), "{\"a\":\"\u{fffd}\"}");
     let context = r#"["https://spdx.org/rdf/3.0.1/spdx-context.jsonld",{"p":"urn:x"}]"#;
     let document = read(&format!(r#"{{"@graph":[],"@context":{context}}}"#));
     assert!(!document.report().standard_context);
@@ -308,10 +406,7 @@ fn rename(tree: &mut Tree, is_id: bool, old: &str, new: &str) {
 /// Adds one random operation to the change, and makes it in the model.
 fn operate(maker: &mut Maker, model: &mut Model, change: &mut Change) {
     let there: Vec<_> = (0..model.len()).filter(|&at| model[at].is_some()).collect();
-    let tree = |json: &str| {
-        let tree = parse(json.as_bytes()).unwrap();
-        parse(tree.json(JsonForm::Source, 0).as_bytes()).unwrap()
-    };
+    let tree = |json: &str| parse(json.as_bytes()).unwrap();
     if there.is_empty() || maker.0.below(6) == 0 {
         let json = maker.object(3);
         change.append(&json);
@@ -717,10 +812,10 @@ fn an_image_gives_the_same_document() {
 
 #[test]
 fn an_image_of_an_edited_document_keeps_the_report() {
-    let json = b"{\"@graph\":[{\"a\":1,\"a\":\"\xff\",\"b\":1e400}]}";
+    let json = b"{\"@graph\":[{\"a\":\"\xff\",\"b\":1e400}]}";
     let mut document = Document::from_slice(json).unwrap();
     let report = document.report().clone();
-    assert!(report.replaced_utf8 && report.repeated_keys == 1 && report.inexact_numbers == 1);
+    assert!(report.replaced_utf8 && report.inexact_numbers == 1);
     document.apply(Change::new().append("{}").clone()).unwrap();
     let copy = Document::from_image(&document.to_image()).unwrap();
     assert_eq!(copy.report(), &report);
@@ -892,13 +987,6 @@ fn past(limit: Limit, offset: usize) -> ReadError {
 
 #[test]
 fn the_reader_refuses_what_is_past_a_limit() {
-    let read_in_pieces = |json: &str, length| {
-        let mut reader = Reader::new();
-        json.as_bytes()
-            .chunks(length)
-            .try_for_each(|piece| reader.push(piece))?;
-        reader.finish()
-    };
     let check = |start: &str, most: &str, end: &str, error: Option<ReadError>| {
         let json = [start, most, end].concat();
         for length in [json.len(), 1000, 7] {
@@ -1300,11 +1388,10 @@ fn many_changes_one_by_one_take_linear_time() {
 
 #[test]
 fn deep_values_take_linear_time() {
-    // As deep as a node can be, each object with a repeated key, around many numbers.
-    let start = r#"{"a":0,"to":{"spdxId":"x"},"a":[1,"#.repeat(31);
+    // As deep as a node can be, around many numbers.
+    let start = r#"{"to":{"spdxId":"x"},"a":[1,"#.repeat(31);
     let json = [&start, "0,".repeat(400_000).as_str(), "0", &"]}".repeat(31)].concat();
     let document = graph(&[json]);
-    assert_eq!(document.report().repeated_keys, 31);
     let node = document.nth(0).unwrap();
     assert_eq!(node.links().count(), 31);
     let mut value = node.object().get("a");

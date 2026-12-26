@@ -311,10 +311,7 @@ impl Document {
             ARRAY | GROWN if children.len() > 0 => *b"[]",
             _ => return leaf(out, value),
         };
-        if options.form == JsonForm::JavaScript
-            && kind(word) == OBJECT
-            && self.keys.has_index(payload(word))
-        {
+        if options.form == JsonForm::JavaScript && kind(word) == OBJECT {
             children = children.sorted();
         }
         out.push(open);
@@ -400,26 +397,7 @@ pub fn escape(out: &mut Vec<u8>, text: &[u8]) {
     out.extend_from_slice(&text[copied..]);
 }
 
-/// The places in `keys` of the members to write, in their order. Of a repeated key only the last member counts, at the place of the first.
-pub fn key_order(keys: &[impl AsRef<[u8]>], form: JsonForm) -> Vec<usize> {
-    let key = |at: usize| keys[at].as_ref();
-    let mut places: Vec<usize> = (0..keys.len()).collect();
-    places.sort_by_key(|&at| key(at));
-    let mut order: Vec<_> = places
-        .chunk_by(|&a, &b| key(a) == key(b))
-        .map(|same| {
-            let index = match form {
-                JsonForm::Source => None,
-                JsonForm::JavaScript => array_index(key(same[0])),
-            };
-            ((index.is_none(), index, same[0]), same[same.len() - 1])
-        })
-        .collect();
-    order.sort_unstable();
-    order.into_iter().map(|(_, last)| last).collect()
-}
-
-/// The number of a key that JavaScript lists before the other keys.
+/// The number of a key that JavaScript lists before the other keys. It is never `u32::MAX`.
 pub fn array_index(key: &[u8]) -> Option<u32> {
     let index: u32 = std::str::from_utf8(key).ok()?.parse().ok()?;
     (index != u32::MAX && index.to_string().as_bytes() == key).then_some(index)
@@ -469,11 +447,10 @@ mod tests {
 
     #[test]
     fn the_source_form_keeps_numbers_order_and_all_that_a_reader_sees() {
-        let input =
-            br#"{"b": 1.0, "10": [1e400, -0, 12345678901234567890], "2": "\/\u0041", "b": 0.10}"#;
+        let input = br#"{"b": 1.0, "10": [1e400, -0, 12345678901234567890], "2": "\/\u0041"}"#;
         assert_eq!(
             rewrite(input, JsonForm::Source, 0).unwrap(),
-            r#"{"b":0.10,"10":[1e400,-0,12345678901234567890],"2":"/A"}"#
+            r#"{"b":1.0,"10":[1e400,-0,12345678901234567890],"2":"/A"}"#
         );
         for (name, bytes) in fixtures() {
             let Ok(compact) = rewrite(&bytes, JsonForm::Source, 0) else {

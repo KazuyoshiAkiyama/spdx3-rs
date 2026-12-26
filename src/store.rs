@@ -18,7 +18,7 @@ use crate::intern::Table;
 use crate::links::Index;
 use crate::schema;
 use crate::value::{Node, NodeId};
-use crate::write::{JsonForm, key_order};
+use crate::write::array_index;
 
 // The kinds of a cell. The first three are leaves: strings and ids by their code, and the text of a number, true or false.
 pub const TEXT: u32 = 0;
@@ -237,10 +237,8 @@ impl Root {
 pub struct ReadReport {
     /// Bytes that are not UTF-8 were read as U+FFFD.
     pub replaced_utf8: bool,
-    /// Numbers whose value changes in a 64-bit floating-point number and back. [`JsonForm::Source`] keeps them, and [`JsonForm::JavaScript`] does not.
+    /// Numbers whose value changes in a 64-bit floating-point number and back. [`JsonForm::Source`](crate::JsonForm::Source) keeps them, and [`JsonForm::JavaScript`](crate::JsonForm::JavaScript) does not.
     pub inexact_numbers: u64,
-    /// Values that are not in the document because their object had the same key again.
-    pub repeated_keys: u64,
     /// `@context` is the official one of a version in [`schema::VERSIONS`]. With another context, names and ids can stand for something else: they are not expanded.
     pub standard_context: bool,
 }
@@ -691,18 +689,16 @@ impl Children<'_> {
         self
     }
 
-    /// In the order of JavaScript.
-    pub fn sorted(self) -> Self {
+    /// In the order of JavaScript, where keys that are array indexes come first.
+    pub fn sorted(mut self) -> Self {
         let keys = &self.document.keys;
-        let sorted = self.clone();
-        let members: Vec<_> = self.collect();
-        let names: Vec<_> = members.iter().map(|&(key, _)| keys.bytes(key)).collect();
-        let order = key_order(&names, JsonForm::JavaScript);
-        Children {
-            left: 0,
-            rest: order.iter().rev().map(|&at| members[at]).collect(),
-            ..sorted
+        let index = |&(key, _): &(u32, Spot)| array_index(keys.bytes(key)).unwrap_or(u32::MAX);
+        if self.clone().any(|member| index(&member) != u32::MAX) {
+            self.rest = self.by_ref().collect();
+            self.rest.sort_by_key(index);
+            self.rest.reverse();
         }
+        self
     }
 }
 

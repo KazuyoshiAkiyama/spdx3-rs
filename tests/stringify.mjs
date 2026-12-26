@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 // Writes tests/stringify.txt: JSON texts, and what JavaScript makes of them. Run it with `node tests/stringify.mjs`.
-// An empty line separates the cases. A case is the input, and if JSON.parse accepts it, the output of JSON.stringify without and with an indent.
+// An empty line separates the cases. A case is the input, and if JSON.parse accepts it, the output of JSON.stringify without and with an indent,
+// or "repeated name" if an object has a name twice, which the library refuses.
 
 import { writeFileSync } from 'node:fs';
 
@@ -60,6 +61,21 @@ function damaged(text) {
   return (text.slice(0, at) + pick(['', pick(ODD)]) + text.slice(at + below(2))).toWellFormed();
 }
 
+/** Whether an object of a JSON text has a name twice. */
+function repeats(json) {
+  const open = [];
+  for (const [token, text] of json.matchAll(/("(?:[^"\\]|\\.)*")\s*:|"(?:[^"\\]|\\.)*"|[{}]/g)) {
+    if (token === '{') open.push(new Set());
+    else if (token === '}') open.pop();
+    else if (text) {
+      const name = JSON.parse(text);
+      if (open.at(-1).has(name)) return true;
+      open.at(-1).add(name);
+    }
+  }
+  return false;
+}
+
 function record(input) {
   let parsed;
   try {
@@ -67,6 +83,7 @@ function record(input) {
   } catch {
     return input;
   }
+  if (repeats(input)) return `${input}\nrepeated name`;
   return [input, JSON.stringify(parsed), JSON.stringify(parsed, null, 2)].join('\n');
 }
 

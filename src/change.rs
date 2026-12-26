@@ -247,9 +247,7 @@ struct ValueReader<'a> {
 
 impl Consumer for ValueReader<'_> {
     fn event(&mut self, event: Event<'_>, offset: u64) -> Result<(), ReadError> {
-        let read = self.cells.event(event, self.document);
-        read.map(|_| ())
-            .map_err(|limit| ReadError::TooLarge { limit, offset })
+        self.cells.event(event, offset, self.document).map(drop)
     }
 }
 
@@ -528,9 +526,8 @@ impl Document {
         };
         parser.push(json.as_bytes(), &mut value)?;
         parser.finish(&mut value)?;
-        let mut cells = value.cells;
-        cells.drop_repeats(&mut self.keys)?;
-        Ok(self.push_cells(&cells.cells)?)
+        let cells = value.cells.cells;
+        Ok(self.push_cells(&cells)?)
     }
 
     /// Reads the object of a node, and gives its place in the pattern.

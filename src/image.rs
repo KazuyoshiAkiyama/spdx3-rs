@@ -15,7 +15,7 @@ use crate::store::*;
 
 const MAGIC: &[u8; 8] = b"spdx3-rs";
 /// Counts up with each change of the format.
-const LAYOUT: u64 = 1;
+const LAYOUT: u64 = 2;
 
 /// The hash FNV-1a of the names of the reference keys: with other ones, other strings are ids.
 const REFERENCE_KEYS_HASH: u64 = {
@@ -234,7 +234,9 @@ impl<'a> Input<'a> {
         for shape in 0..self.count(STRINGS)? as u32 {
             let mut list = Vec::new();
             for _ in 0..self.count(PROPERTIES)? {
-                list.extend(self.below(names.count)?.to_le_bytes());
+                let key = self.below(names.count)?;
+                check(keys_of(&list).all(|other| other != key))?;
+                list.extend(key.to_le_bytes());
             }
             check(keys.shape(&list).is_ok_and(|code| code == shape))?;
         }
@@ -266,7 +268,6 @@ impl<'a> Input<'a> {
             }
             OBJECT => {
                 check(depth < DEPTH && rest < keys.shape_count() as u64)?;
-                check(!keys.repeats(rest as usize))?;
                 pattern.extend([cell(OBJECT, rest as u32), 0]);
                 for key in keys_of(keys.of_shape(rest as usize)) {
                     self.pattern(keys, depth + 1, keys.role(key), pattern, leaves)?;
@@ -322,7 +323,6 @@ impl Document {
         out.extend(REFERENCE_KEYS_HASH.to_le_bytes());
         push(&mut out, u64::from(self.report.replaced_utf8));
         push(&mut out, self.report.inexact_numbers);
-        push(&mut out, self.report.repeated_keys);
         push_strings(&mut out, self.root_json().map(str::as_bytes).into_iter());
         let names: Vec<_> = (0..self.keys.len() as u32)
             .map(|key| self.keys.bytes(key))
@@ -390,7 +390,6 @@ impl Document {
         let mut report = ReadReport {
             replaced_utf8: input.number()? != 0,
             inexact_numbers: input.number()?,
-            repeated_keys: input.number()?,
             standard_context: false,
         };
         let (root, _) = input.strings(usize::MAX)?;

@@ -3,18 +3,18 @@
 
 //! The slow and simple model of a document for the tests: trees of JSON, and walks over all of them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::number::write_javascript;
 use crate::random::Random;
 use crate::read::{Consumer, Event, Parser};
 use crate::schema::{is_reference, is_subclass};
-use crate::write::{key_order, write_string};
+use crate::write::{array_index, write_string};
 use crate::*;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Tree {
-    /// The members in the order of the input, repeated keys included.
+    /// The members in the order of the input.
     Object(Vec<(Vec<u8>, Tree)>),
     Array(Vec<Tree>),
     Text(Vec<u8>),
@@ -32,7 +32,7 @@ pub fn parse(json: &[u8]) -> Result<Tree, ReadError> {
 }
 
 impl Tree {
-    /// The JSON of the value, with only the last value of a repeated key.
+    /// The JSON of the value.
     pub fn json(&self, form: JsonForm, indent: u8) -> String {
         let mut out = Vec::new();
         let line = match indent {
@@ -48,13 +48,16 @@ impl Tree {
         let inner = format!("{line}{indent}");
         match self {
             Tree::Object(members) if !members.is_empty() => {
-                let keys: Vec<_> = members.iter().map(|(key, _)| key).collect();
-                for (place, at) in key_order(&keys, form).into_iter().enumerate() {
+                let mut members: Vec<_> = members.iter().collect();
+                if form == JsonForm::JavaScript {
+                    members.sort_by_key(|(key, _)| array_index(key).unwrap_or(u32::MAX));
+                }
+                for (place, (key, value)) in members.into_iter().enumerate() {
                     out.push(b"{,"[usize::from(place > 0)]);
                     out.extend_from_slice(inner.as_bytes());
-                    write_string(out, &members[at].0, b"");
+                    write_string(out, key, b"");
                     out.extend_from_slice(if indent.is_empty() { b":" } else { b": " });
-                    members[at].1.write(form, indent, &inner, out);
+                    value.write(form, indent, &inner, out);
                 }
                 out.extend_from_slice(line.as_bytes());
                 out.push(b'}');
@@ -78,13 +81,13 @@ impl Tree {
         }
     }
 
-    /// The last value under a key.
+    /// The value under a key.
     pub fn get(&self, key: &str) -> Option<&Tree> {
         let Tree::Object(members) = self else {
             return None;
         };
-        let mut members = members.iter().rev();
         members
+            .iter()
             .find(|(other, _)| other == key.as_bytes())
             .map(|(_, value)| value)
     }
@@ -233,6 +236,8 @@ impl Maker {
         for _ in 0..self.0.below(5) {
             members.push(format!(r#""{}":{}"#, self.key(), self.value(depth)));
         }
+        let mut names = BTreeSet::new();
+        members.retain(|member| names.insert(member.split_once(':').unwrap().0.to_string()));
         format!("{{{}}}", members.join(","))
     }
 
@@ -492,10 +497,9 @@ pub fn check(document: &Document, nodes: &[Tree]) {
     }
 }
 
-/// The nodes of a JSON text, with only the last value of a repeated key.
+/// The nodes of a JSON text.
 pub fn nodes_of(json: &[u8]) -> Vec<Tree> {
     let whole = parse(json).unwrap();
-    let whole = parse(whole.json(JsonForm::Source, 0).as_bytes()).unwrap();
     match whole.get("@graph") {
         Some(graph) => match graph {
             Tree::Array(nodes) => nodes.clone(),
