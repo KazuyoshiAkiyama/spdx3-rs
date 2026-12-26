@@ -871,7 +871,7 @@ fn an_image_gives_the_same_document() {
     }
 }
 
-/// `to_image` writes most documents of the tests in one or two steps.
+/// With short steps, because `to_image` needs only a few for a small document.
 fn check_image_pieces(document: &Document) {
     let expected = document.to_image();
     for step in [1, 50] {
@@ -893,16 +893,27 @@ fn check_image_pieces(document: &Document) {
 #[test]
 fn a_step_of_an_image_is_short_inside_a_group_too() {
     let nodes: Vec<_> = (0..1_000).map(|n| format!(r#"{{"a":"{n}"}}"#)).collect();
-    let mut pieces = graph(&nodes).image_pieces(10);
-    let mut image = Vec::new();
-    let mut steps = 0;
-    while pieces.next(&mut image) {
-        assert!(image.len() < 100, "{}", image.len());
-        image.clear();
-        steps += 1;
-    }
-    // Each node has a value, a string with its length, and the number of its group.
-    assert!(steps >= 400, "{steps}");
+    let steps = |document: Document| {
+        let mut pieces = document.image_pieces(10);
+        let mut image = Vec::new();
+        let mut steps = 0;
+        while pieces.next(&mut image) {
+            assert!(image.len() < 100, "{}", image.len());
+            image.clear();
+            steps += 1;
+        }
+        steps
+    };
+    let mut document = graph(&nodes);
+    let as_read = steps(document.clone());
+    // The string of a node has two passes for its order, a length and its bytes, and a node has the number of its group.
+    assert!(as_read >= 500, "{as_read}");
+
+    let json = source(&document).len();
+    document.apply(Change::new().append("{}").clone()).unwrap();
+    let changed = steps(document);
+    // The JSON is read in steps too.
+    assert!(changed >= as_read + json / 10, "{changed}");
 }
 
 #[test]

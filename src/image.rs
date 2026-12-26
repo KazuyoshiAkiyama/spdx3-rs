@@ -114,7 +114,7 @@ impl Strings {
 }
 
 /// A step ends after the column with which it has read more numbers than this.
-const STEP: usize = 1 << 21;
+const READ_STEP: usize = 1 << 21;
 
 /// Ends a step.
 async fn pause() {
@@ -127,8 +127,8 @@ async fn pause() {
 }
 
 /// Goes on to the next `pause`, or to the end.
-fn next_step<T>(reading: Pin<&mut (impl Future<Output = T> + ?Sized)>) -> Option<T> {
-    match reading.poll(&mut Context::from_waker(Waker::noop())) {
+fn next_step<T>(work: Pin<&mut (impl Future<Output = T> + ?Sized)>) -> Option<T> {
+    match work.poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(read) => Some(read),
         Poll::Pending => None,
     }
@@ -137,54 +137,39 @@ fn next_step<T>(reading: Pin<&mut (impl Future<Output = T> + ?Sized)>) -> Option
 /// The work of a step of the writer. A number counts as 1, and so do 8 bytes of a string and 1 byte of JSON.
 const WRITE_STEP: usize = 1 << 18;
 
-/// Calls `write` for each item. False if the work that `write` returned uses up `left` before.
-fn fill<T>(
-    out: &mut Vec<u8>,
-    left: &mut usize,
-    items: &mut impl Iterator<Item = T>,
-    write: &mut impl FnMut(&mut Vec<u8>, T) -> usize,
-) -> bool {
-    let mut rest = *left;
-    for item in items {
-        let work = write(out, item);
-        if work >= rest {
-            return false;
-        }
-        rest -= work;
-    }
-    *left = rest;
-    true
-}
-
-fn swap(bytes: &mut Vec<u8>, shared: &Mutex<Vec<u8>>) {
-    std::mem::swap(bytes, &mut *shared.lock().expect("no holder panics"));
-}
-
-/// The bytes that the caller gave to a step.
+/// Where the writer puts its bytes, and the work left in the step.
 struct Output {
     bytes: Vec<u8>,
-    /// Has the bytes between two steps.
+    /// Takes the bytes at the end of a step.
     shared: Arc<Mutex<Vec<u8>>>,
-    /// The work of a step, and what is left of it for this one.
+    /// The work of a step.
     step: usize,
+    /// What is left of it in this step.
     left: usize,
 }
 
 impl Output {
+    fn hand_over(&mut self) {
+        *self.shared.lock().expect("no holder panics") = std::mem::take(&mut self.bytes);
+    }
+
     async fn end_step(&mut self) {
-        swap(&mut self.bytes, &self.shared);
+        self.hand_over();
         pause().await;
-        swap(&mut self.bytes, &self.shared);
         self.left = self.step;
     }
 
     async fn each<T>(
         &mut self,
-        mut items: impl Iterator<Item = T>,
+        items: impl Iterator<Item = T>,
         mut write: impl FnMut(&mut Vec<u8>, T) -> usize,
     ) {
-        while !fill(&mut self.bytes, &mut self.left, &mut items, &mut write) {
-            self.end_step().await;
+        for item in items {
+            let work = write(&mut self.bytes, item);
+            self.left = self.left.saturating_sub(work);
+            if self.left == 0 {
+                self.end_step().await;
+            }
         }
     }
 
@@ -216,7 +201,7 @@ impl Output {
     }
 }
 
-/// The bytes of [`Document::to_image`] in pieces, for a program that does other work between them, such as a server.
+/// The bytes of [`Document::to_image`] in pieces, for a program that does other work between them.
 ///
 /// Unstable: it can change before version 1.0.
 ///
@@ -233,23 +218,21 @@ impl Output {
 /// # Ok::<(), spdx3_rs::ReadError>(())
 /// ```
 pub struct ImagePieces {
-    /// None after the last step.
     writing: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
-    /// Has the bytes of the caller during a step.
+    /// Has the bytes of a step after it.
     shared: Arc<Mutex<Vec<u8>>>,
 }
 
 impl ImagePieces {
-    /// Does the next step and appends the bytes that are ready to `out`, which can be none. False if nothing was left.
+    /// Does the next step and appends the bytes that are ready to `out`. Often there are none, so look before you send a piece as a chunk of HTTP, where an empty one is the end. False if nothing was left.
     ///
-    /// A step is short in a large document too. But a document that was changed is first written as JSON and read again, and one step does all of [`Reader::finish`].
+    /// A step is short in a large document too, unless one node has millions of values. But after a change, even one that was undone, the document is first written as JSON and read again, and the end of that reading, [`Reader::finish`], is one long step.
     pub fn next(&mut self, out: &mut Vec<u8>) -> bool {
         let Some(writing) = &mut self.writing else {
             return false;
         };
-        swap(out, &self.shared);
         let is_over = next_step(writing.as_mut()).is_some();
-        swap(out, &self.shared);
+        out.append(&mut self.shared.lock().expect("no holder panics"));
         if is_over {
             self.writing = None;
         }
@@ -495,7 +478,6 @@ impl Document {
             step,
             left: step,
         };
-        swap(&mut output.bytes, &output.shared);
         let document = if self.is_as_read {
             self
         } else {
@@ -503,27 +485,22 @@ impl Document {
         };
         let (base, keys) = (&document.base, &document.keys);
 
-        // The values are written last, but they give the strings their order. One long `Vec` would be copied as a whole when it grows.
+        // The values are written last, but they give the strings their order.
         let mut ids = Order::new(base.tails.count);
         let mut texts = Order::new(base.texts.count);
         let mut values = Vec::new();
-        let mut part = Vec::new();
         for top in &base.groups {
-            for (kind, mut places) in document.columns(top) {
+            for (kind, places) in document.columns(top) {
                 let order = if kind == ID { &mut ids } else { &mut texts };
                 let mut last = 0;
-                let mut write = |out: &mut Vec<u8>, at| {
-                    push_near(out, &mut last, order.place(base.values.get(at)));
-                    1
-                };
-                while !fill(&mut part, &mut output.left, &mut places, &mut write) {
-                    part.shrink_to_fit();
-                    values.push(std::mem::take(&mut part));
-                    output.end_step().await;
-                }
+                output
+                    .each(places, |_, at| {
+                        push_near(&mut values, &mut last, order.place(base.values.get(at)));
+                        1
+                    })
+                    .await;
             }
         }
-        values.push(part);
 
         let out = &mut output.bytes;
         out.extend(MAGIC);
@@ -576,11 +553,13 @@ impl Document {
                 1
             })
             .await;
-        for part in values {
-            output.end_step().await;
-            output.bytes.extend(part);
-        }
-        swap(&mut output.bytes, &output.shared);
+        output
+            .each(values.into_iter(), |out, byte| {
+                out.push(byte);
+                1
+            })
+            .await;
+        output.hand_over();
     }
 
     /// The same document without what edits left behind.
@@ -591,9 +570,11 @@ impl Document {
         let report = self.report.clone();
         let mut pieces = self.into_json_pieces(&WriteOptions::default());
         while pieces.next(&mut json, output.step) {
-            reader.push(&json).expect(WITHIN);
+            for part in json.chunks(output.step) {
+                reader.push(part).expect(WITHIN);
+                output.end_step().await;
+            }
             json.clear();
-            output.end_step().await;
         }
         let mut document = reader.finish().expect(WITHIN);
         document.report = report;
@@ -685,7 +666,7 @@ impl Document {
                     }
                 }
                 since_pause += rows as usize;
-                if since_pause > STEP {
+                if since_pause > READ_STEP {
                     since_pause = 0;
                     pause().await;
                 }
