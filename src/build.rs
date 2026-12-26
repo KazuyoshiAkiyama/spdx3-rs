@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::intern::Interner;
 use crate::limits::{ID_BYTES, NAME_BYTES, NAMES, NODES, PROPERTIES, TYPES, VALUES};
+use crate::number::write_javascript;
 use crate::read::{Consumer, Event, Limit, Parser, ReadError};
 use crate::schema;
 use crate::steps::{Pace, STEP, next_step, run};
@@ -145,6 +146,8 @@ pub struct Cells {
     keys: Vec<u8>,
     /// What the last key says about the values after it.
     role: Role,
+    /// Set by [`Reader::javascript_numbers`].
+    javascript_numbers: bool,
 }
 
 struct Open {
@@ -228,6 +231,14 @@ impl Cells {
             }
             Event::Text(text) if self.role.holds_ids() => cell(ID, codes.id(text)?),
             Event::Text(text) => cell(TEXT, codes.text(text)?),
+            Event::Number(text) if self.javascript_numbers => {
+                let mut written = Vec::new();
+                write_javascript(&mut written, text);
+                match &written[..] {
+                    b"null" => cell(NULL, 0),
+                    number => cell(LITERAL, codes.text(number)?),
+                }
+            }
             Event::Number(text) => cell(LITERAL, codes.text(text.as_bytes())?),
             Event::Bool(value) => {
                 cell(LITERAL, codes.text(if value { b"true" } else { b"false" })?)
@@ -565,6 +576,27 @@ impl Reader {
     /// This does not bound the memory, which can be many times the size of the text.
     pub fn max_bytes(mut self, bytes: u64) -> Reader {
         self.max_bytes = bytes;
+        self
+    }
+
+    /// Keeps each number as `JSON.stringify(JSON.parse(input))` of JavaScript writes it, and not as it is spelled: `7.50` as `7.5`, and `1e400` as `null`.
+    ///
+    /// So [`Document::find`] finds it as a program in JavaScript shows it. The numbers of a [`Change`](crate::Change) stay as they are spelled.
+    ///
+    /// Unstable: it can change before version 1.0.
+    ///
+    /// ```
+    /// use spdx3_rs::Reader;
+    ///
+    /// let mut reader = Reader::new().javascript_numbers();
+    /// reader.push(br#"{"@graph": [{"type": "Person", "x": 7.50}]}"#)?;
+    /// let document = reader.finish()?;
+    /// assert_eq!(document.nodes().next().unwrap().object().to_string(), r#"{"type":"Person","x":7.5}"#);
+    /// # Ok::<(), spdx3_rs::ReadError>(())
+    /// ```
+    pub fn javascript_numbers(mut self) -> Reader {
+        self.builder.root.value.javascript_numbers = true;
+        self.builder.nodes.value.javascript_numbers = true;
         self
     }
 

@@ -112,6 +112,44 @@ fn the_javascript_form_is_that_of_json_stringify_everywhere() {
 }
 
 #[test]
+fn numbers_are_found_as_they_are_kept() {
+    for (spelled, in_javascript) in [
+        ("7.50", "7.5"),
+        ("1E3", "1000"),
+        ("0.00001", "0.00001"),
+        ("0.0000001", "1e-7"),
+        ("1.0", "1"),
+        ("-0", "0"),
+        ("-0.0", "0"),
+        ("12345678901234567890", "12345678901234567000"),
+        ("100000000000000000000000", "1e+23"),
+        ("1e-400", "0"),
+        ("1e400", "null"),
+        ("-1e400", "null"),
+    ] {
+        let json = format!(
+            r#"{{"y":{spelled},"@graph":[{{"x":{spelled}}},{{"z":[{{"x":{spelled}}}]}}]}}"#
+        );
+        for (reader, kept) in [
+            (Reader::new(), spelled),
+            (Reader::new().javascript_numbers(), in_javascript),
+        ] {
+            let mut reader = reader;
+            reader.push(json.as_bytes()).unwrap();
+            let document = reader.finish().unwrap();
+            assert_eq!(source(&document), json.replace(spelled, kept));
+            let lossy = read(&json).report().inexact_numbers;
+            assert_eq!(document.report().inexact_numbers, lossy, "{spelled}");
+            for text in [spelled, in_javascript] {
+                let is_found = kept != "null" && kept.to_lowercase().contains(&text.to_lowercase());
+                let found = document.find(text).nodes(&document).unwrap().count();
+                assert_eq!(found, if is_found { 2 } else { 0 }, "{spelled} {text}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_document_in_pieces_is_the_same_document() {
     for (name, bytes, document) in documents() {
         let mut reader = Reader::new();

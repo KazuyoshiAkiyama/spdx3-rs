@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 What you can rely on:
 
-- A document that is read and written keeps its order, its numbers as they are spelled, and properties that SPDX does not define. White space and the escapes of strings are not kept as written. Bytes that are not UTF-8, and lone surrogates such as `\ud83d`, are read as U+FFFD, and `ReadReport` tells it.
+- A document that is read and written keeps its order, its numbers as they are spelled (unless `Reader::javascript_numbers` is called), and properties that SPDX does not define. White space and the escapes of strings are not kept as written. Bytes that are not UTF-8, and lone surrogates such as `\ud83d`, are read as U+FFFD, and `ReadReport` tells it.
 - A change is made whole or not at all, and can be undone.
 - Input that is not a document gives an error, and so does an object with two properties of one name. So does input that is past a limit, for example more than 64 levels of nesting: the module `limits` lists all, which hold for changes too. `Reader::max_bytes` sets one for the size of the input. On `wasm32-unknown-unknown`, call `set_hash_seed` with a random number first, or a prepared document can take very long to read.
 
