@@ -298,14 +298,14 @@ impl<'a> Node<'a> {
 
     /// The references of the node and of the objects inside of it, in the order of the document. An id that stands there twice comes twice.
     ///
-    /// The first call after reading or after a change takes time in proportion to the whole document, as for [`Node::referrers`], [`Relationship::from`], [`Relationship::to`], [`Document::get`] and [`Document::all`].
+    /// The first call after reading or after a change takes time in proportion to the whole document. The same holds for [`Relationship::from`], [`Relationship::to`], [`Document::get`], [`Document::all`] and [`Text::nodes`], which share that work.
     pub fn links(self) -> impl Iterator<Item = Link<'a>> {
         self.document.links_of(self.number, None)
     }
 
     /// The references to the node, in the order of the nodes that have them. With a repeated id, the first node gets them all.
     ///
-    /// The first call takes time as for [`Node::links`].
+    /// The first call after reading or after a change takes time in proportion to the whole document, also after a call of [`Node::links`].
     pub fn referrers(self) -> impl Iterator<Item = Link<'a>> {
         self.document.referrers_of(self.number)
     }

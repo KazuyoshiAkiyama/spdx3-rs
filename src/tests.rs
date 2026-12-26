@@ -930,7 +930,7 @@ fn use_all(mut document: Document) {
 
 #[test]
 fn an_image_without_its_end_is_an_error() {
-    // The last column holds one number again and again, and its first distance needs two bytes.
+    // Column `b` holds one number again and again, and its first distance needs two bytes.
     let nodes = (0..200).map(|node| match node {
         ..100 => format!(r#"{{"a":"{node}"}}"#),
         _ => r#"{"b":"x","c":"0"}"#.to_owned(),

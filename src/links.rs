@@ -91,7 +91,7 @@ pub struct Index {
     plans: Plans,
     /// Id -> the nodes that have it.
     owners: Owners,
-    /// Id -> the nodes that refer to it, with a place in `link_keys`. Made when it is first asked for.
+    /// Id -> the nodes that refer to it, with a place in `Plans::link_keys`. Made when it is first asked for.
     referrers: OnceLock<Links>,
 }
 
@@ -191,7 +191,7 @@ impl Index {
     }
 }
 
-/// The hash of an id in two parts, wherever it is split.
+/// The hash of an id, whole or split at `prefix_length`.
 fn hash_id(table: &Table, start: &[u8], end: &[u8]) -> u32 {
     let (start, end) = match end {
         b"" => start.split_at(prefix_length(start)),

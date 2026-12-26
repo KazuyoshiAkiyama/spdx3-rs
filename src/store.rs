@@ -430,7 +430,7 @@ impl Document {
         (0..self.len()).map(|position| self.node_at(position))
     }
 
-    /// The node with a number, or None if it was removed.
+    /// The node with a number, or None if there is none.
     pub fn node(&self, at: NodeId) -> Option<Node<'_>> {
         let is_there = at.0 < self.node_count && self.edited.get(&at.0) != Some(&NONE);
         is_there.then(|| Node::new(self, at.0))
@@ -623,7 +623,7 @@ impl Document {
         if kind(word) != OBJECT {
             return None;
         }
-        // Without `children`, because this is what most calls for a value end in.
+        // Without `children`, which does more than one lookup needs.
         let mut keys = keys_of(self.keys.of_shape(payload(word)));
         let place = keys.position(|other| other == key)?;
         let first = object.slot as usize + 2;
