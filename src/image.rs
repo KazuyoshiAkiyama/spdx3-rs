@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::future::poll_fn;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::OnceLock;
 use std::task::{Context, Poll, Waker};
 
@@ -134,20 +134,63 @@ impl Strings {
     }
 }
 
-/// The numbers in columns that one step reads.
+/// A step ends after the column with which it has read more numbers than this.
 const STEP: usize = 1 << 21;
 
-/// Ends a step: the next poll goes on from here.
+/// Ends a step.
 async fn pause() {
     let mut is_over = false;
-    poll_fn(|context| {
-        if std::mem::replace(&mut is_over, true) {
-            return Poll::Ready(());
-        }
-        context.waker().wake_by_ref();
-        Poll::Pending
+    poll_fn(|_| match std::mem::replace(&mut is_over, true) {
+        true => Poll::Ready(()),
+        false => Poll::Pending,
     })
     .await;
+}
+
+/// Goes on to the next `pause`, or to the end.
+fn next_step<T>(reading: Pin<&mut (impl Future<Output = T> + ?Sized)>) -> Option<T> {
+    match reading.poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(read) => Some(read),
+        Poll::Pending => None,
+    }
+}
+
+/// Reads an image as [`Document::from_image`] does, but in steps, for a program that has other work on the same thread, such as a web page.
+///
+/// Unstable: it can change before version 1.0.
+///
+/// ```
+/// # let json = br#"{"@graph":[{"type":"Person","name":"Ann"}]}"#;
+/// use spdx3_rs::{Document, ImageReader};
+///
+/// let mut reader = ImageReader::new(Document::from_slice(json)?.to_image());
+/// let mut steps = 1;
+/// let document = loop {
+///     match reader.next() {
+///         Some(document) => break document?,
+///         None => steps += 1,
+///     }
+/// };
+/// assert!(steps > 1 && document.len() == 1);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub struct ImageReader(Pin<Box<dyn Future<Output = Result<Document, ImageError>> + Send>>);
+
+impl ImageReader {
+    /// Has read nothing yet.
+    pub fn new(image: Vec<u8>) -> ImageReader {
+        ImageReader(Box::pin(async move { Document::read_image(&image).await }))
+    }
+
+    /// Does the next step, and gives the document or the error after the last one. A step has no fixed length: it grows with the document.
+    ///
+    /// # Panics
+    ///
+    /// If it is called again after the last step.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Option<Result<Document, ImageError>> {
+        next_step(self.0.as_mut())
+    }
 }
 
 /// The part of an image that is not read yet.
@@ -422,36 +465,15 @@ impl Document {
     ///
     /// Unstable: it can change before version 1.0.
     pub fn from_image(image: &[u8]) -> Result<Document, ImageError> {
-        let mut read = pin!(Document::from_image_in_steps(image));
+        let mut reading = pin!(Document::read_image(image));
         loop {
-            if let Poll::Ready(read) = read.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            if let Some(read) = next_step(reading.as_mut()) {
                 return read;
             }
         }
     }
 
-    /// The same as [`Document::from_image`] in steps, for a program that has other work on the same thread, such as a web page. Each poll does one step, and only the last one is ready.
-    ///
-    /// ```
-    /// # let json = br#"{"@graph":[{"type":"Person","name":"Ann"}]}"#;
-    /// # use spdx3_rs::Document;
-    /// use std::task::{Context, Poll, Waker};
-    ///
-    /// let image = Document::from_slice(json)?.to_image();
-    /// let mut reading = Box::pin(Document::from_image_in_steps(&image));
-    /// let mut steps = 1;
-    /// let document = loop {
-    ///     match reading.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-    ///         Poll::Ready(document) => break document?,
-    ///         Poll::Pending => steps += 1,
-    ///     }
-    /// };
-    /// assert!(steps > 1 && document.len() == 1);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    ///
-    /// Unstable: it can change before version 1.0.
-    pub async fn from_image_in_steps(image: &[u8]) -> Result<Document, ImageError> {
+    async fn read_image(image: &[u8]) -> Result<Document, ImageError> {
         let mut input = Input(image);
         check(input.take(MAGIC.len())? == MAGIC)?;
         if input.number()? != LAYOUT || input.take(8)? != REFERENCE_KEYS_HASH.to_le_bytes() {
