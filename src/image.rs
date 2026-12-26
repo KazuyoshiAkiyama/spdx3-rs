@@ -4,16 +4,15 @@
 //! The tables of a document as bytes, which are faster to read than JSON.
 
 use std::fmt;
-use std::future::poll_fn;
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::task::{Context, Poll, Waker};
 
 use crate::build::{Keys, Reader, Role, keys_of};
 use crate::column::{Bits, Column, Packer, fold, unfold};
 use crate::limits::*;
 use crate::number::is_number;
 use crate::schema_table::REFERENCE_KEYS;
+use crate::steps::{Pace, STEP, next_step, pause, run};
 use crate::store::*;
 use crate::write::WriteOptions;
 
@@ -116,46 +115,6 @@ impl Strings {
 /// A step ends after the column with which it has read more numbers than this.
 const READ_STEP: usize = 1 << 21;
 
-/// Ends a step.
-async fn pause() {
-    let mut is_over = false;
-    poll_fn(|_| match std::mem::replace(&mut is_over, true) {
-        true => Poll::Ready(()),
-        false => Poll::Pending,
-    })
-    .await;
-}
-
-/// Goes on to the next `pause`, or to the end.
-fn next_step<T>(work: Pin<&mut (impl Future<Output = T> + ?Sized)>) -> Option<T> {
-    match work.poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(read) => Some(read),
-        Poll::Pending => None,
-    }
-}
-
-/// The work of a step of the writer. A number counts as 1, and so do 8 bytes of a string and 1 byte of JSON.
-const WRITE_STEP: usize = 1 << 18;
-
-/// Calls `write` for each item until the work that it returns reaches `left`. False then, even after the last item.
-fn fill<T>(
-    out: &mut Vec<u8>,
-    left: &mut usize,
-    items: &mut impl Iterator<Item = T>,
-    write: &mut impl FnMut(&mut Vec<u8>, T) -> usize,
-) -> bool {
-    let mut rest = *left;
-    for item in items {
-        let work = write(out, item);
-        if work >= rest {
-            return false;
-        }
-        rest -= work;
-    }
-    *left = rest;
-    true
-}
-
 fn swap(bytes: &mut Vec<u8>, shared: &Mutex<Vec<u8>>) {
     std::mem::swap(bytes, &mut *shared.lock().expect("no holder panics"));
 }
@@ -166,18 +125,14 @@ struct Output {
     bytes: Vec<u8>,
     /// Hands the bytes of the caller over at the start and the end of a step.
     shared: Arc<Mutex<Vec<u8>>>,
-    /// The work of a step.
-    step: usize,
-    /// What is left of it in this step.
-    left: usize,
+    pace: Pace,
 }
 
 impl Output {
     async fn end_step(&mut self) {
         swap(&mut self.bytes, &self.shared);
-        pause().await;
+        self.pace.end_step().await;
         swap(&mut self.bytes, &self.shared);
-        self.left = self.step;
     }
 
     async fn each<T>(
@@ -185,7 +140,10 @@ impl Output {
         mut items: impl Iterator<Item = T>,
         mut write: impl FnMut(&mut Vec<u8>, T) -> usize,
     ) {
-        while !fill(&mut self.bytes, &mut self.left, &mut items, &mut write) {
+        while !self
+            .pace
+            .fill(&mut items, |item| write(&mut self.bytes, item))
+        {
             self.end_step().await;
         }
     }
@@ -243,7 +201,7 @@ pub struct ImagePieces {
 impl ImagePieces {
     /// Does the next step and appends the bytes that are ready to `out`. Often there are none, so look before you send a piece as a chunk of HTTP, where an empty one is the end. False if nothing was left.
     ///
-    /// A step is short in a large document too, unless one node has millions of values. But after a change, even one that was undone, the document is first written as JSON and read again, and the end of that reading, [`Reader::finish`], is one long step.
+    /// A step is short in a large document too, unless one node has millions of values.
     pub fn next(&mut self, out: &mut Vec<u8>) -> bool {
         let Some(writing) = &mut self.writing else {
             return false;
@@ -478,7 +436,7 @@ impl Document {
     ///
     /// Unstable: it can change before version 1.0.
     pub fn into_image_pieces(self) -> ImagePieces {
-        self.image_pieces(WRITE_STEP)
+        self.image_pieces(STEP)
     }
 
     pub(crate) fn image_pieces(self, step: usize) -> ImagePieces {
@@ -493,8 +451,7 @@ impl Document {
         let mut output = Output {
             bytes: Vec::new(),
             shared,
-            step,
-            left: step,
+            pace: Pace::new(step),
         };
         swap(&mut output.bytes, &output.shared);
         let document = if self.is_as_read {
@@ -513,11 +470,10 @@ impl Document {
             for (kind, mut places) in document.columns(top) {
                 let order = if kind == ID { &mut ids } else { &mut texts };
                 let mut last = 0;
-                let mut write = |out: &mut Vec<u8>, at| {
-                    push_near(out, &mut last, order.place(base.values.get(at)));
+                while !output.pace.fill(&mut places, |at| {
+                    push_near(&mut part, &mut last, order.place(base.values.get(at)));
                     1
-                };
-                while !fill(&mut part, &mut output.left, &mut places, &mut write) {
+                }) {
                     part.shrink_to_fit();
                     values.push(std::mem::take(&mut part));
                     output.end_step().await;
@@ -591,14 +547,20 @@ impl Document {
         let mut json = Vec::new();
         let report = self.report.clone();
         let mut pieces = self.into_json_pieces(&WriteOptions::default());
-        while pieces.next(&mut json, output.step) {
-            for part in json.chunks(output.step) {
+        while pieces.next(&mut json, output.pace.step) {
+            for part in json.chunks(output.pace.step) {
                 reader.push(part).expect(WITHIN);
                 output.end_step().await;
             }
             json.clear();
         }
-        let mut document = reader.finish().expect(WITHIN);
+        let mut steps = reader.finish_steps(output.pace.step);
+        let mut document = loop {
+            match steps.step() {
+                Some(document) => break document.expect(WITHIN),
+                None => output.end_step().await,
+            }
+        };
         document.report = report;
         document
     }
@@ -607,12 +569,7 @@ impl Document {
     ///
     /// Unstable: it can change before version 1.0.
     pub fn from_image(image: &[u8]) -> Result<Document, ImageError> {
-        let mut reading = pin!(Document::read_image(image));
-        loop {
-            if let Some(read) = next_step(reading.as_mut()) {
-                return read;
-            }
-        }
+        run(Document::read_image(image))
     }
 
     async fn read_image(image: &[u8]) -> Result<Document, ImageError> {
@@ -715,7 +672,7 @@ impl Document {
         }
 
         let base = Base {
-            places: Places::new(&group_of, groups.len()),
+            places: Places::new(&group_of, groups.len(), &mut Pace::new(READ_STEP)).await,
             groups: tops,
             values: values.finish(),
             texts,

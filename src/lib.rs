@@ -51,11 +51,12 @@ mod read;
 pub mod schema;
 #[rustfmt::skip]
 mod schema_table;
+mod steps;
 mod store;
 mod value;
 mod write;
 
-pub use build::Reader;
+pub use build::{FinishSteps, Reader};
 pub use change::{Change, EditError, Revision, Undo};
 pub use find::{Hits, WrongRevision};
 pub use image::{ImageError, ImagePieces, ImageReader};

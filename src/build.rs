@@ -4,13 +4,14 @@
 //! Turns the events of the parser into the tables of a document.
 
 use std::io::Read;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
-use crate::column::Column;
 use crate::intern::Interner;
 use crate::limits::{ID_BYTES, NAME_BYTES, NAMES, NODES, PROPERTIES, TYPES, VALUES};
 use crate::read::{Consumer, Event, Limit, Parser, ReadError};
 use crate::schema;
+use crate::steps::{Pace, STEP, next_step, run};
 use crate::store::*;
 
 /// What a key says about the value under it.
@@ -378,11 +379,13 @@ impl Builder {
         Ok(())
     }
 
-    fn finish(self) -> Document {
+    async fn finish(self, pace: &mut Pace) -> Document {
         let mut rows = vec![0; self.widths.len()];
-        for &group in &self.group_of {
+        pace.each(self.group_of.iter(), |&group| {
             rows[group as usize] += 1;
-        }
+            1
+        })
+        .await;
         let (pattern, starts, _) = self.patterns.into_parts();
         let mut sum = 0;
         let mut groups = Vec::with_capacity(rows.len());
@@ -398,7 +401,7 @@ impl Builder {
         let mut values = vec![0; self.leaves.len()];
         let mut next: Vec<_> = groups.iter().map(|group| group.first as usize).collect();
         let mut leaves = &self.leaves[..];
-        for &group in &self.group_of {
+        pace.each(self.group_of.iter(), |&group| {
             let group = group as usize;
             let end = groups.get(group + 1).map_or(sum, |group| group.first);
             let width = (end - groups[group].first) / rows[group];
@@ -408,17 +411,20 @@ impl Builder {
             }
             next[group] += 1;
             leaves = rest;
-        }
+            1 + row.len()
+        })
+        .await;
+        drop(self.leaves);
         let codes = self.codes;
-        let (tails, prefix_of) = Strings::of_ids(codes.tails);
+        let (tails, prefix_of) = Strings::new(codes.tails, pace).await;
         let base = Base {
-            places: Places::new(&self.group_of, groups.len()),
+            places: Places::new(&self.group_of, groups.len(), pace).await,
             groups,
-            values: values.into_iter().collect(),
-            texts: Strings::new(codes.texts),
+            values: pace.column(values).await,
+            texts: Strings::new(codes.texts, pace).await.0,
             tails,
-            prefix_of,
-            prefixes: Strings::new(codes.prefixes),
+            prefix_of: pace.column(prefix_of).await,
+            prefixes: Strings::new(codes.prefixes, pace).await.0,
             plain_ids: OnceLock::new(),
         };
         let pattern = pattern.as_chunks().0.iter();
@@ -428,20 +434,17 @@ impl Builder {
 }
 
 impl Strings {
-    fn new(interner: Interner) -> Strings {
-        Strings::of_ids(interner).0
-    }
-
-    fn of_ids(interner: Interner) -> (Strings, Column) {
+    /// With the words beside them.
+    async fn new(interner: Interner, pace: &mut Pace) -> (Strings, Vec<u32>) {
         let (mut bytes, starts, besides) = interner.into_parts();
         bytes.shrink_to_fit();
         let text = String::from_utf8(bytes).expect("these were strings");
         let strings = Strings {
             count: starts.len() - 1,
-            starts: starts.into_iter().collect(),
+            starts: pace.column(starts).await,
             text,
         };
-        (strings, besides.into_iter().collect())
+        (strings, besides)
     }
 }
 
@@ -583,7 +586,22 @@ impl Reader {
     }
 
     /// Ends the text and gives the document.
-    pub fn finish(mut self) -> Result<Document, ReadError> {
+    pub fn finish(self) -> Result<Document, ReadError> {
+        run(self.end(STEP))
+    }
+
+    /// Does the work of [`Reader::finish`] in steps.
+    ///
+    /// Unstable: it can change before version 1.0.
+    pub fn into_finish_steps(self) -> FinishSteps {
+        self.finish_steps(STEP)
+    }
+
+    pub(crate) fn finish_steps(self, step: usize) -> FinishSteps {
+        FinishSteps(Box::pin(self.end(step)))
+    }
+
+    async fn end(mut self, step: usize) -> Result<Document, ReadError> {
         self.push(b"")?;
         let counts = self.parser.finish(&mut self.builder)?;
         let RootBuilder {
@@ -592,11 +610,12 @@ impl Reader {
             has_graph,
             ..
         } = self.builder;
-        let mut document = root.finish();
+        let mut pace = Pace::new(step);
+        let mut document = root.finish(&mut pace).await;
         if has_graph {
             nodes.codes.keys = document.keys.clone();
             let root = Root::new(document);
-            document = nodes.finish();
+            document = nodes.finish(&mut pace).await;
             document.root = Some(Arc::new(root));
         }
         document.report = ReadReport {
@@ -606,6 +625,38 @@ impl Reader {
             standard_context: document.has_standard_context(),
         };
         Ok(document)
+    }
+}
+
+/// Does what [`Reader::finish`] does, but in steps, for a program that has other work on the same thread, such as a server.
+///
+/// Unstable: it can change before version 1.0.
+///
+/// ```
+/// use spdx3_rs::Reader;
+///
+/// let mut reader = Reader::new();
+/// reader.push(br#"{"@graph": [{"type": "Person", "spdxId": "urn:a"}]}"#)?;
+/// let mut steps = reader.into_finish_steps();
+/// let document = loop {
+///     if let Some(document) = steps.step() {
+///         break document?;
+///     }
+///     // Other work goes here.
+/// };
+/// assert_eq!(document.len(), 1);
+/// # Ok::<(), spdx3_rs::ReadError>(())
+/// ```
+pub struct FinishSteps(Pin<Box<dyn Future<Output = Result<Document, ReadError>> + Send>>);
+
+impl FinishSteps {
+    /// Does the next step. `None` means that more steps follow; the last one gives the document or the error. A step is short in a large document too, unless one node has millions of values.
+    ///
+    /// # Panics
+    ///
+    /// If it is called again after the last step.
+    pub fn step(&mut self) -> Option<Result<Document, ReadError>> {
+        next_step(self.0.as_mut())
     }
 }
 

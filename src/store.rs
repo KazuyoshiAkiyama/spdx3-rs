@@ -17,6 +17,7 @@ use crate::find::Lowered;
 use crate::intern::Table;
 use crate::links::Index;
 use crate::schema;
+use crate::steps::Pace;
 use crate::value::{Node, NodeId};
 use crate::write::array_index;
 
@@ -123,13 +124,13 @@ pub struct Places {
 const BLOCK: usize = 128;
 
 impl Places {
-    pub fn new(group_of: &[u32], group_count: usize) -> Places {
+    pub async fn new(group_of: &[u32], group_count: usize, pace: &mut Pace) -> Places {
         let mut local = Vec::with_capacity(group_of.len());
         let (mut tables, mut groups) = (Vec::new(), Vec::<[u32; 2]>::new());
         let mut starts = vec![0; group_count + 1];
         // Group -> its last entry in `groups`.
         let mut entry_of = vec![usize::MAX; group_count];
-        for block in group_of.chunks(BLOCK) {
+        pace.each(group_of.chunks(BLOCK), |block| {
             let table = groups.len();
             tables.push(table as u32);
             for &group in block {
@@ -141,7 +142,9 @@ impl Places {
                 local.push((*entry - table) as u8);
                 starts[group as usize] += 1;
             }
-        }
+            block.len()
+        })
+        .await;
         groups.shrink_to_fit();
         let mut sum = 0;
         for start in &mut starts {
@@ -149,16 +152,18 @@ impl Places {
         }
         let mut next = starts.clone();
         let mut members = vec![0; group_of.len()];
-        for (node, &group) in (0..).zip(group_of) {
+        pace.each((0..).zip(group_of), |(node, &group)| {
             members[next[group as usize] as usize] = node;
             next[group as usize] += 1;
-        }
+            1
+        })
+        .await;
         Places {
             local,
             tables,
             groups,
             starts,
-            members: members.into_iter().collect(),
+            members: pace.column(members).await,
         }
     }
 

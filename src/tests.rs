@@ -125,6 +125,59 @@ fn a_document_in_pieces_is_the_same_document() {
     }
 }
 
+/// The document, and the number of steps.
+fn finish_in_steps(json: &[u8], step: usize) -> (Document, usize) {
+    let [mut dropped, mut steps] = [(); 2].map(|()| {
+        let mut reader = Reader::new();
+        reader.push(json).unwrap();
+        reader.finish_steps(step)
+    });
+    let mut count = 1;
+    loop {
+        if let Some(document) = steps.step() {
+            return (document.unwrap(), count);
+        }
+        count += 1;
+        if count % 2 == 0 {
+            assert!(dropped.step().is_none());
+        }
+    }
+}
+
+#[test]
+fn a_document_finished_in_steps_is_the_same_document() {
+    for (name, bytes, document) in documents() {
+        for step in [1, 50] {
+            let (in_steps, _) = finish_in_steps(&bytes, step);
+            assert_eq!(in_steps.report(), document.report(), "{name}");
+            assert_eq!(in_steps.root_json(), document.root_json(), "{name}");
+            assert_eq!(in_steps.to_image(), document.to_image(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn the_first_step_of_the_end_tells_that_the_input_is_no_document() {
+    for (json, expected) in [
+        (r#"{"@graph":[{"a":1}"#, ReadError::Syntax { offset: 18 }),
+        (r#"{"a":1}"#, ReadError::Failed),
+    ] {
+        let mut reader = Reader::new();
+        let _ = reader.push(json.as_bytes());
+        let error = reader.into_finish_steps().step().unwrap().unwrap_err();
+        assert_eq!(error, expected);
+    }
+}
+
+#[test]
+fn a_step_of_the_end_is_short_inside_a_column_too() {
+    let nodes: Vec<_> = (0..1_000).map(|n| format!(r#"{{"a":"{n}"}}"#)).collect();
+    let json = source(&graph(&nodes));
+    let (_, steps) = finish_in_steps(json.as_bytes(), 10);
+    // The nodes are counted, moved with their strings and grouped, and 3 columns are packed. Only the blocks of `Places` are longer than a step.
+    assert!((700..750).contains(&steps), "{steps}");
+}
+
 #[test]
 fn answers_are_those_of_a_walk() {
     for (_, bytes, document) in documents() {
