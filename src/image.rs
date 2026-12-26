@@ -69,7 +69,7 @@ fn push_near(out: &mut Vec<u8>, last: &mut u32, number: u32) {
     push(out, fold(distance));
 }
 
-fn push_strings<'a>(out: &mut Vec<u8>, strings: impl ExactSizeIterator<Item = &'a [u8]> + Clone) {
+fn push_strings<'a>(out: &mut Vec<u8>, strings: impl ExactSizeIterator<Item = &'a str> + Clone) {
     push(out, strings.len() as u64);
     strings
         .clone()
@@ -83,10 +83,10 @@ fn push_strings<'a>(out: &mut Vec<u8>, strings: impl ExactSizeIterator<Item = &'
                     digit - b'a' + 10
                 }
             };
-            let pairs = text.as_chunks::<2>().0.iter();
+            let pairs = text.as_bytes().as_chunks::<2>().0.iter();
             out.extend(pairs.map(|&[high, low]| digit(high) << 4 | digit(low)));
         } else {
-            out.extend_from_slice(text);
+            out.extend_from_slice(text.as_bytes());
         }
     }
 }
@@ -117,16 +117,16 @@ impl Order {
 }
 
 /// Whether a string is written as the bytes that its hexadecimal digits stand for. As text, a compressor cannot make it that short.
-fn is_hash(text: &[u8]) -> bool {
+fn is_hash(text: &str) -> bool {
     text.len() >= 32
         && text.len().is_multiple_of(2)
         && text
-            .iter()
+            .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl Strings {
-    fn iter(&self) -> impl ExactSizeIterator<Item = &[u8]> + Clone {
+    fn iter(&self) -> impl ExactSizeIterator<Item = &str> + Clone {
         (0..self.count).map(|at| self.get(at))
     }
 }
@@ -217,11 +217,10 @@ impl<'a> Input<'a> {
         let strings = Strings {
             count,
             starts: starts.finish(),
-            bytes,
+            text: String::from_utf8(bytes).map_err(|_| ImageError::Damaged)?,
         };
-        check(is_text(&strings.bytes))?;
-        let starts = (0..count).filter_map(|at| strings.bytes.get(strings.starts.get(at) as usize));
-        check(starts.into_iter().all(|byte| !(0x80..0xc0).contains(byte)))?;
+        let mut starts = (0..count).map(|at| strings.starts.get(at) as usize);
+        check(starts.all(|start| strings.text.is_char_boundary(start)))?;
         Ok((strings, longest))
     }
 
@@ -229,7 +228,7 @@ impl<'a> Input<'a> {
         let mut keys = Keys::new();
         let (names, _) = self.strings(NAME_BYTES)?;
         for (at, name) in (0..).zip(names.iter()) {
-            check(keys.code(name).is_ok_and(|code| code == at))?;
+            check(keys.code(name.as_bytes()).is_ok_and(|code| code == at))?;
         }
         for shape in 0..self.count(STRINGS)? as u32 {
             let mut list = Vec::new();
@@ -287,17 +286,6 @@ impl<'a> Input<'a> {
     }
 }
 
-/// Whether bytes are UTF-8, but for lone halves of characters.
-fn is_text(mut bytes: &[u8]) -> bool {
-    while let Err(error) = std::str::from_utf8(bytes) {
-        match &bytes[error.valid_up_to()..] {
-            [0xed, 0xa0..=0xbf, 0x80..=0xbf, rest @ ..] => bytes = rest,
-            _ => return false,
-        }
-    }
-    true
-}
-
 impl Document {
     /// The document as bytes that [`Document::from_image`] reads faster than JSON. What was undone or replaced is not in them, and [`NodeId`](crate::NodeId)s do not survive.
     ///
@@ -322,10 +310,11 @@ impl Document {
         push(&mut out, LAYOUT);
         out.extend(REFERENCE_KEYS_HASH.to_le_bytes());
         push(&mut out, u64::from(self.report.replaced_utf8));
+        push(&mut out, self.report.replaced_surrogates);
         push(&mut out, self.report.inexact_numbers);
-        push_strings(&mut out, self.root_json().map(str::as_bytes).into_iter());
+        push_strings(&mut out, self.root_json().into_iter());
         let names: Vec<_> = (0..self.keys.len() as u32)
-            .map(|key| self.keys.bytes(key))
+            .map(|key| self.keys.name(key))
             .collect();
         push_strings(&mut out, names.iter().copied());
         push(&mut out, self.keys.shape_count() as u64);
@@ -389,6 +378,7 @@ impl Document {
         }
         let mut report = ReadReport {
             replaced_utf8: input.number()? != 0,
+            replaced_surrogates: input.number()?,
             inexact_numbers: input.number()?,
             standard_context: false,
         };
@@ -451,9 +441,9 @@ impl Document {
         }
         check(input.0.is_empty())?;
         for text in literals.list() {
-            let text = std::str::from_utf8(texts.get(text as usize));
-            let is_literal = |text| matches!(text, "true" | "false") || is_number(text);
-            check(text.is_ok_and(|text| text.len() <= NUMBER_CHARS && is_literal(text)))?;
+            let text = texts.get(text as usize);
+            check(text.len() <= NUMBER_CHARS)?;
+            check(matches!(text, "true" | "false") || is_number(text))?;
         }
 
         // Else each id is short enough.
@@ -481,7 +471,8 @@ impl Document {
         };
         let mut document = Document::from_base(base, keys, pattern, cells as usize);
         if root.count == 1 {
-            let read = Document::from_slice(root.get(0)).map_err(|_| ImageError::Damaged)?;
+            let read =
+                Document::from_slice(root.get(0).as_bytes()).map_err(|_| ImageError::Damaged)?;
             check(read.is_empty() && read.root.is_some())?;
             check(document.keys.add_names(&read.keys).is_ok())?;
             document.root = read.root;

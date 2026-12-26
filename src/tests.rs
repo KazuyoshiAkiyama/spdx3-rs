@@ -248,8 +248,10 @@ fn a_repeated_name_is_an_error_with_its_place() {
         r#""@graph":[]}"#.to_string(),
     )];
     for (before, after) in OBJECTS {
-        for name in ["a", "\\u0061"] {
-            cases.push((before.into(), format!(r#""{name}":2{after}"#)));
+        // A lone surrogate and another one are the same name after they are read.
+        let before = before.replace("\"a\"", r#""a":0,"\udfff""#);
+        for name in ["a", "\\u0061", "\\ud800", "\u{fffd}"] {
+            cases.push((before.clone(), format!(r#""{name}":2{after}"#)));
         }
         read(&format!(r#"{before}"other":2{after}"#));
     }
@@ -260,6 +262,68 @@ fn a_repeated_name_is_an_error_with_its_place() {
             let error = read_in_pieces(&json, length).unwrap_err();
             assert_eq!(error, ReadError::RepeatedName { offset }, "{json}");
         }
+    }
+}
+
+#[test]
+fn a_lone_surrogate_is_replaced_and_counted_everywhere() {
+    let json = r#"{"\ud800r":["\udc00"],"@graph":[{"spdxId":"urn/\ud83d","to":["urn/\ude00","urn/\ud83d\ude00"],"\udfff":{"\ud800":"\ud800\ud800"}},{"type":"\ud83dRelationship"}]}"#;
+    let expected = json.replace(r"\ud83d\ude00", "\u{1f600}");
+    let expected = ["ud800", "udc00", "ud83d", "ude00", "udfff"]
+        .iter()
+        .fold(expected, |json, lone| {
+            json.replace(&format!("\\{lone}"), "\u{fffd}")
+        });
+    for length in [json.len(), 7, 1] {
+        let document = read_in_pieces(json, length).unwrap();
+        assert_eq!(document.report().replaced_surrogates, 9);
+        assert!(!document.report().replaced_utf8);
+        assert_eq!(source(&document), expected);
+        assert_eq!(write(&document, JsonForm::JavaScript, 0), expected);
+        let node = document.get("urn/\u{fffd}").unwrap();
+        assert_eq!(node.referrers().count(), 1);
+        assert!(node.object().get("\u{fffd}").is_some());
+        assert!(document.nth(1).unwrap().relationship().is_some());
+        let copy = Document::from_image(&document.to_image()).unwrap();
+        assert_eq!(copy.report(), document.report());
+        assert_eq!(source(&copy), expected);
+    }
+
+    let mut document = graph(&["{}"]);
+    let node = NodeId::from(0);
+    let mut change = Change::new();
+    change
+        .root(r#"{"\ud800":"\ud800","@graph":[]}"#)
+        .set(node, "a", r#"{"\ud800":"\ud800"}"#)
+        .insert(node, "to", r#""\ud800""#)
+        .append(r#"{"\ud800":"\ud800"}"#);
+    document.apply(change).unwrap();
+    assert_eq!(
+        source(&document),
+        r#"{"_":"_","@graph":[{"a":{"_":"_"},"to":["_"]},{"_":"_"}]}"#.replace('_', "\u{fffd}")
+    );
+    // The report is about what was read.
+    assert_eq!(document.report().replaced_surrogates, 0);
+    let mut replaced = Change::new();
+    replaced.replace(node, r#"{"\ud800":1,"\udfff":2}"#);
+    let error = document.apply(replaced).unwrap_err().to_string();
+    assert_eq!(
+        error,
+        "operation 0: an object has a property twice, at byte 12"
+    );
+}
+
+/// In the bytes of an image, a surrogate has 3 bytes that are not UTF-8.
+#[test]
+fn an_image_with_a_lone_surrogate_is_damaged() {
+    let image = graph(&[r#"{"a":"\uffff"}"#]).to_image();
+    let at = image
+        .windows(3)
+        .position(|part| part == "\u{ffff}".as_bytes());
+    for (bytes, is_right) in [(b"\xef\xbf\xbd", true), (b"\xed\xa0\x80", false)] {
+        let mut image = image.clone();
+        image[at.unwrap()..][..3].copy_from_slice(bytes);
+        assert_eq!(Document::from_image(&image).is_ok(), is_right);
     }
 }
 
@@ -359,11 +423,12 @@ fn texts_compare_by_content() {
     let [id, name, comment, x, y] =
         ["spdxId", "name", "comment", "x", "y"].map(|key| object.text(key).unwrap());
     assert!(id == name && name < comment && x < id && id == "a/b" && id != "a/" && x < y);
+    assert_eq!((id.to_str(), id.as_parts()), ("a/b".into(), ("a/", "b")));
     let set = std::collections::HashSet::from([id, name, comment]);
     assert_eq!(set.len(), 2);
     assert_eq!(
-        (y.to_str(), y.as_parts(), &*y.to_string_lossy()),
-        (None, None, "\u{fffd}\u{fffd}\u{fffd}")
+        (y.to_str(), y.as_parts()),
+        ("\u{fffd}".into(), ("\u{fffd}", ""))
     );
 }
 
@@ -372,7 +437,7 @@ fn texts_compare_by_content() {
 /// The nodes that the document should have, by number.
 type Model = Vec<Option<Tree>>;
 
-fn members(model: &mut Model, at: usize) -> &mut Vec<(Vec<u8>, Tree)> {
+fn members(model: &mut Model, at: usize) -> &mut Vec<(String, Tree)> {
     match &mut model[at] {
         Some(Tree::Object(members)) => members,
         _ => panic!(),
@@ -390,13 +455,8 @@ fn rename(tree: &mut Tree, is_id: bool, old: &str, new: &str) {
             .for_each(|item| rename(item, is_id, old, new)),
         Tree::Object(members) => {
             for (key, value) in members {
-                let key = String::from_utf8_lossy(key);
-                rename(
-                    value,
-                    is_reference(&key) || ["spdxId", "@id"].contains(&&*key),
-                    old,
-                    new,
-                );
+                let is_id = is_reference(key) || ["spdxId", "@id"].contains(&key.as_str());
+                rename(value, is_id, old, new);
             }
         }
         _ => {}
@@ -414,29 +474,29 @@ fn operate(maker: &mut Maker, model: &mut Model, change: &mut Change) {
     }
     let at = there[maker.0.below(there.len())];
     let node = NodeId::from(at as u32);
-    // As JSON writes it, and as it is.
-    let key = maker.key().replace("\\ud800", "");
+    // As it is, and not as JSON writes it.
+    let key = maker.key().replace("\\ud800", "\u{fffd}");
     let place = members(model, at)
         .iter()
-        .position(|(other, _)| other == key.as_bytes());
+        .position(|(other, _)| *other == key);
     match maker.0.below(8) {
         0..2 => {
             let json = maker.value(3);
             change.set(node, &key, &json);
             match place {
                 Some(place) => members(model, at)[place].1 = tree(&json),
-                None => members(model, at).push((key.into(), tree(&json))),
+                None => members(model, at).push((key, tree(&json))),
             }
         }
         2 => {
             change.unset(node, &key);
-            members(model, at).retain(|(other, _)| other != key.as_bytes());
+            members(model, at).retain(|(other, _)| *other != key);
         }
         3..5 => {
             let json = maker.value(2);
             change.insert(node, &key, &json);
             match place {
-                None => members(model, at).push((key.into(), Tree::Array(vec![tree(&json)]))),
+                None => members(model, at).push((key, Tree::Array(vec![tree(&json)]))),
                 Some(place) => {
                     let value = &mut members(model, at)[place].1;
                     let mut items = value.items().to_vec();
@@ -464,10 +524,10 @@ fn operate(maker: &mut Maker, model: &mut Model, change: &mut Change) {
                 }
                 None => {
                     let members = members(model, at);
-                    let new = Tree::Text(new.into());
-                    match members.iter_mut().find(|(key, _)| key == b"spdxId") {
+                    let new = Tree::Text(new);
+                    match members.iter_mut().find(|(key, _)| key == "spdxId") {
                         Some((_, value)) => *value = new,
-                        None => members.push((b"spdxId".into(), new)),
+                        None => members.push(("spdxId".into(), new)),
                     }
                 }
             }
@@ -623,7 +683,7 @@ fn a_change_is_made_whole_or_not_at_all() {
     assert_eq!(appended, NodeId::from(2), "no number is lost");
     assert_eq!(
         source(&document),
-        r#"{"@graph":[{"spdxId":"c","to":["c"],"x":1,"new é":{"\ud800":1}},{}],"y":1}"#
+        r#"{"@graph":[{"spdxId":"c","to":["c"],"x":1,"new é":{"�":1}},{}],"y":1}"#
     );
 }
 

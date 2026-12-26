@@ -30,7 +30,7 @@ fn find(bytes: &[u8], from: usize, mut hit: impl FnMut(Block) -> u32) -> usize {
     bytes.len().min(at + hits.trailing_zeros() as usize)
 }
 
-/// The first quote, backslash or control character. `ascii` stays true only if every byte before it is ASCII.
+/// The first quote, backslash or control character. These are also the characters that a writer escapes. `ascii` stays true only if every byte before it is ASCII.
 #[inline(always)]
 pub fn string_stop(bytes: &[u8], from: usize, ascii: &mut bool) -> usize {
     find(bytes, from, |block| {
@@ -39,20 +39,6 @@ pub fn string_stop(bytes: &[u8], from: usize, ascii: &mut bool) -> usize {
             .equal(Block::splat(b'"'))
             .or(block.equal(Block::splat(b'\\')));
         quotes.or(block.less(Block::splat(b' '))).high_bits()
-    })
-}
-
-/// The first byte that a writer may have to escape: as `string_stop`, and 0xED, with which a surrogate starts.
-#[inline(always)]
-pub fn escape_stop(bytes: &[u8], from: usize) -> usize {
-    find(bytes, from, |block| {
-        let quotes = block
-            .equal(Block::splat(b'"'))
-            .or(block.equal(Block::splat(b'\\')));
-        let others = block
-            .less(Block::splat(b' '))
-            .or(block.equal(Block::splat(0xed)));
-        quotes.or(others).high_bits()
     })
 }
 
@@ -258,8 +244,6 @@ mod tests {
             assert_eq!(string_stop(&bytes, from, &mut ascii), expected);
             assert!(!ascii || bytes[from..expected].is_ascii());
             assert!(ascii || !bytes[from..].is_ascii());
-            let expected = stop(&|byte| byte < 32 || matches!(byte, b'"' | b'\\' | 0xed));
-            assert_eq!(escape_stop(&bytes, from), expected);
         }
     }
 

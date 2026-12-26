@@ -3,7 +3,7 @@
 
 // Writes tests/stringify.txt: JSON texts, and what JavaScript makes of them. Run it with `node tests/stringify.mjs`.
 // An empty line separates the cases. A case is the input, and if JSON.parse accepts it, the output of JSON.stringify without and with an indent,
-// or "repeated name" if an object has a name twice, which the library refuses.
+// or "repeated name" if an object has a name twice, which the library refuses. A lone surrogate is U+FFFD in the output, as in the library.
 
 import { writeFileSync } from 'node:fs';
 
@@ -68,13 +68,16 @@ function repeats(json) {
     if (token === '{') open.push(new Set());
     else if (token === '}') open.pop();
     else if (text) {
-      const name = JSON.parse(text);
+      const name = JSON.parse(text).toWellFormed();
       if (open.at(-1).has(name)) return true;
       open.at(-1).add(name);
     }
   }
   return false;
 }
+
+/** Makes a lone surrogate U+FFFD. JSON.stringify writes only those as an escape. */
+const wellFormed = (json) => json.replace(/\\(?:(ud[0-9a-f]{3})|.)/g, (escape, lone) => (lone ? '\ufffd' : escape));
 
 function record(input) {
   let parsed;
@@ -84,7 +87,7 @@ function record(input) {
     return input;
   }
   if (repeats(input)) return `${input}\nrepeated name`;
-  return [input, JSON.stringify(parsed), JSON.stringify(parsed, null, 2)].join('\n');
+  return [input, wellFormed(JSON.stringify(parsed)), wellFormed(JSON.stringify(parsed, null, 2))].join('\n');
 }
 
 const inputs = new Set();

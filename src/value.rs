@@ -115,7 +115,7 @@ pub struct Array<'a> {
 
 /// A string.
 ///
-/// It is not a `&str`, because a document stores the common start of many ids once, and because a string of JSON can hold half of a character that has two in UTF-16.
+/// It is not a `&str`, because a document stores the common start of many ids once.
 /// It compares, sorts and hashes by its content.
 ///
 /// ```
@@ -124,14 +124,14 @@ pub struct Array<'a> {
 /// let id = document.nodes().next().unwrap().id().unwrap();
 /// assert_eq!(id, "https://example.org/ann");
 /// assert_eq!(id.to_string(), "https://example.org/ann");
-/// let (start, end) = id.as_parts().unwrap();
+/// let (start, end) = id.as_parts();
 /// assert_eq!([start, end].concat(), "https://example.org/ann");
 /// # Ok::<(), spdx3_rs::ReadError>(())
 /// ```
 #[derive(Clone, Copy)]
 pub struct Text<'a> {
-    start: &'a [u8],
-    end: &'a [u8],
+    start: &'a str,
+    end: &'a str,
     id: TextId,
 }
 
@@ -194,7 +194,7 @@ impl Document {
         self.keys.find(name).map(Key)
     }
 
-    /// The name of a property. Half of a character that has two in UTF-16 is U+FFFD.
+    /// The name of a property.
     pub fn key_name(&self, key: Key) -> Option<&str> {
         ((key.0 as usize) < self.keys.len()).then(|| self.keys.name(key.0))
     }
@@ -267,13 +267,12 @@ impl<'a> Node<'a> {
     pub fn class(self) -> Option<Text<'a>> {
         let text = |word| Text::new(self.document, word);
         let types: Vec<_> = self.document.types(self.top()).map(text).collect();
-        let names: Vec<_> = types.iter().filter_map(|text| text.to_str()).collect();
+        // A type is stored in one part.
         let is_primary = |text: &&Text<'_>| {
-            text.to_str().is_some_and(|name| {
-                let is_above =
-                    |other: &Cow<'_, str>| *other != name && schema::is_subclass(other, &name);
-                schema::is_known(&name) && !names.iter().any(is_above)
-            })
+            let name = text.start;
+            let is_above =
+                |other: &Text<'_>| other.start != name && schema::is_subclass(other.start, name);
+            schema::is_known(name) && !types.iter().any(is_above)
         };
         types.iter().find(is_primary).or(types.first()).copied()
     }
@@ -416,32 +415,21 @@ impl<'a> Text<'a> {
         self.id
     }
 
-    /// The string in two parts, without a copy. Where it is split can change with each version. None if it has half of a character that has two in UTF-16.
-    pub fn as_parts(self) -> Option<(&'a str, &'a str)> {
-        Some((
-            std::str::from_utf8(self.start).ok()?,
-            std::str::from_utf8(self.end).ok()?,
-        ))
+    /// The string in two parts, without a copy. Where it is split can change with each version.
+    pub fn as_parts(self) -> (&'a str, &'a str) {
+        (self.start, self.end)
     }
 
-    /// The string, copied if it is stored in two parts. None if it has half of a character that has two in UTF-16.
-    pub fn to_str(self) -> Option<Cow<'a, str>> {
-        Some(match self.as_parts()? {
+    /// The string, copied if it is stored in two parts.
+    pub fn to_str(self) -> Cow<'a, str> {
+        match self.as_parts() {
             (text, "") | ("", text) => Cow::Borrowed(text),
             (start, end) => Cow::Owned([start, end].concat()),
-        })
-    }
-
-    /// The string, with U+FFFD for half of a character that has two in UTF-16.
-    pub fn to_string_lossy(self) -> Cow<'a, str> {
-        self.to_str().unwrap_or_else(|| {
-            let text = [self.start, self.end].concat();
-            Cow::Owned(String::from_utf8_lossy(&text).into_owned())
-        })
+        }
     }
 
     fn bytes(self) -> impl Iterator<Item = u8> {
-        self.start.iter().chain(self.end).copied()
+        self.start.bytes().chain(self.end.bytes())
     }
 }
 
@@ -474,7 +462,7 @@ impl Hash for Text<'_> {
 
 impl PartialEq<str> for Text<'_> {
     fn eq(&self, other: &str) -> bool {
-        other.as_bytes().strip_prefix(self.start) == Some(self.end)
+        other.strip_prefix(self.start) == Some(self.end)
     }
 }
 
@@ -486,7 +474,7 @@ impl PartialEq<&str> for Text<'_> {
 
 impl fmt::Display for Text<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.pad(&self.to_string_lossy())
+        f.pad(&self.to_str())
     }
 }
 
@@ -538,7 +526,7 @@ debug_as_json!(Number Object Array Value);
 
 impl fmt::Debug for Text<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&*self.to_string_lossy(), f)
+        fmt::Debug::fmt(&*self.to_str(), f)
     }
 }
 

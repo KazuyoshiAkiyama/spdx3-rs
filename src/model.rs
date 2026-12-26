@@ -9,15 +9,16 @@ use crate::number::write_javascript;
 use crate::random::Random;
 use crate::read::{Consumer, Event, Parser};
 use crate::schema::{is_reference, is_subclass};
+use crate::store::string_of;
 use crate::write::{array_index, write_string};
 use crate::*;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Tree {
     /// The members in the order of the input.
-    Object(Vec<(Vec<u8>, Tree)>),
+    Object(Vec<(String, Tree)>),
     Array(Vec<Tree>),
-    Text(Vec<u8>),
+    Text(String),
     Number(String),
     Bool(bool),
     Null,
@@ -55,7 +56,7 @@ impl Tree {
                 for (place, (key, value)) in members.into_iter().enumerate() {
                     out.push(b"{,"[usize::from(place > 0)]);
                     out.extend_from_slice(inner.as_bytes());
-                    write_string(out, key, b"");
+                    write_string(out, key, "");
                     out.extend_from_slice(if indent.is_empty() { b":" } else { b": " });
                     value.write(form, indent, &inner, out);
                 }
@@ -73,7 +74,7 @@ impl Tree {
             }
             Tree::Object(_) => out.extend_from_slice(b"{}"),
             Tree::Array(_) => out.extend_from_slice(b"[]"),
-            Tree::Text(text) => write_string(out, text, b""),
+            Tree::Text(text) => write_string(out, text, ""),
             Tree::Number(text) if form == JsonForm::JavaScript => write_javascript(out, text),
             Tree::Number(text) => out.extend_from_slice(text.as_bytes()),
             Tree::Bool(value) => out.extend_from_slice(value.to_string().as_bytes()),
@@ -88,7 +89,7 @@ impl Tree {
         };
         members
             .iter()
-            .find(|(other, _)| other == key.as_bytes())
+            .find(|(other, _)| other == key)
             .map(|(_, value)| value)
     }
 
@@ -103,13 +104,13 @@ impl Tree {
 #[derive(Default)]
 struct Builder {
     /// The open objects and arrays, each with the key it belongs to.
-    open: Vec<(Vec<u8>, Tree)>,
-    key: Vec<u8>,
+    open: Vec<(String, Tree)>,
+    key: String,
     root: Option<Tree>,
 }
 
 impl Builder {
-    fn add(&mut self, key: Vec<u8>, value: Tree) {
+    fn add(&mut self, key: String, value: Tree) {
         match self.open.last_mut() {
             Some((_, Tree::Object(members))) => members.push((key, value)),
             Some((_, Tree::Array(items))) => items.push(value),
@@ -128,8 +129,8 @@ impl Consumer for Builder {
                 let (key, value) = self.open.pop().expect("the parser pairs the brackets");
                 self.add(key, value);
             }
-            Event::Key(text) => self.key = text.to_vec(),
-            Event::Text(text) => self.add(key, Tree::Text(text.to_vec())),
+            Event::Key(text) => self.key = string_of(text),
+            Event::Text(text) => self.add(key, Tree::Text(string_of(text))),
             Event::Number(text) => self.add(key, Tree::Number(text.to_string())),
             Event::Bool(value) => self.add(key, Tree::Bool(value)),
             Event::Null => self.add(key, Tree::Null),
@@ -252,11 +253,7 @@ impl Maker {
 
 pub fn text(tree: &Tree) -> Option<String> {
     match tree {
-        // Lone halves stay different from each other this way.
-        Tree::Text(text) => Some(match std::str::from_utf8(text) {
-            Ok(text) => text.into(),
-            Err(_) => format!("not UTF-8: {}", text.escape_ascii()),
-        }),
+        Tree::Text(text) => Some(text.clone()),
         _ => None,
     }
 }
@@ -280,7 +277,7 @@ fn references(value: &Tree, key: Option<&str>, found: &mut Vec<(String, String)>
         Tree::Object(members) => {
             found.extend(key.and_then(|key| Some((key.into(), id_of(value)?))));
             for (name, value) in members {
-                let name = std::str::from_utf8(name).ok();
+                let name = Some(name.as_str());
                 references(value, name.filter(|name| is_reference(name)), found);
             }
         }
@@ -298,8 +295,8 @@ fn links(node: &Tree) -> Vec<(String, String)> {
     };
     let mut found = Vec::new();
     for (name, value) in members {
-        let name = std::str::from_utf8(name).unwrap_or_default();
         let end = format!("<{name}>");
+        let name = name.as_str();
         let key = match name {
             "from" | "to" if is_relationship => Some(&*end),
             _ => Some(name).filter(|name| is_reference(name)),
@@ -313,27 +310,17 @@ fn values(tree: &Tree, found: &mut Vec<String>) {
     match tree {
         Tree::Object(members) => members.iter().for_each(|(_, value)| values(value, found)),
         Tree::Array(items) => items.iter().for_each(|item| values(item, found)),
-        Tree::Text(text) => found.push(String::from_utf8_lossy(text).to_lowercase()),
+        Tree::Text(text) => found.push(text.to_lowercase()),
         Tree::Number(text) => found.push(text.to_lowercase()),
         Tree::Bool(value) => found.push(value.to_string()),
         Tree::Null => {}
     }
 }
 
-fn shown(text: Text<'_>) -> String {
-    match text.to_str() {
-        Some(text) => text.into_owned(),
-        None => {
-            let json = Value::Text(text).to_string();
-            self::text(&parse(json.as_bytes()).unwrap()).unwrap()
-        }
-    }
-}
-
 fn target(target: Target<'_>) -> Result<usize, String> {
     match target {
         Target::Node(node) => Ok(u32::from(node.at()) as usize),
-        Target::Unknown(id) => Err(shown(id)),
+        Target::Unknown(id) => Err(id.to_string()),
     }
 }
 
@@ -356,11 +343,9 @@ pub fn check(document: &Document, nodes: &[Tree]) {
         assert_eq!(document.position(at), Some(position));
         assert_eq!(document.nth(position).unwrap().at(), at);
         assert_eq!(document.node(at).unwrap().at(), at);
-        assert_eq!(node.id().map(shown), id_of(tree));
+        assert_eq!(node.id().map(|id| id.to_string()), id_of(tree));
         assert_eq!(node.object().to_string(), tree.json(JsonForm::Source, 0));
-        // A key with a lone half has no `str` to ask with.
-        let members = node.object().iter();
-        for (key, value) in members.filter(|(key, _)| !key.contains('\u{fffd}')) {
+        for (key, value) in node.object().iter() {
             let found = node.object().get(key).unwrap();
             assert_eq!(found.to_string(), value.to_string());
         }
@@ -433,11 +418,9 @@ pub fn check(document: &Document, nodes: &[Tree]) {
         assert_eq!(found, expected);
     }
     for (id, expected) in &owners {
-        if !id.starts_with("not UTF-8") {
-            let found: Vec<_> = document.all(id).map(|node| node.at()).collect();
-            assert_eq!(&found, expected);
-            assert_eq!(document.get(id).unwrap().at(), expected[0]);
-        }
+        let found: Vec<_> = document.all(id).map(|node| node.at()).collect();
+        assert_eq!(&found, expected);
+        assert_eq!(document.get(id).unwrap().at(), expected[0]);
     }
     assert!(document.get("no such id").is_none());
     for class in ["Element", "software_File", "x_Unknown"] {

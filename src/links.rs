@@ -177,9 +177,9 @@ impl Document {
         visit: &mut impl FnMut(u32, Spot),
     ) {
         for (key, value) in members {
-            let link = match self.keys.bytes(key) {
-                b"from" if is_relationship => FROM,
-                b"to" if is_relationship => TO,
+            let link = match self.keys.name(key) {
+                "from" if is_relationship => FROM,
+                "to" if is_relationship => TO,
                 _ if self.keys.role(key) == Role::Reference => key + 2,
                 _ => NONE,
             };
@@ -209,7 +209,7 @@ impl Document {
     /// By the name, so that a class that the schema table does not know counts too.
     pub(crate) fn is_relationship(&self, top: Spot) -> bool {
         self.types(top)
-            .any(|class| self.parts(class).0.ends_with(b"Relationship"))
+            .any(|class| self.parts(class).0.ends_with("Relationship"))
     }
 
     /// The links from a node, or only those from its property `only`.
@@ -284,7 +284,7 @@ impl Document {
     /// The hash of the id with a code.
     fn id_hash(&self, table: &Table, code: u32) -> u32 {
         let (start, end) = self.parts(cell(ID, code));
-        table.hash(&[start, end].concat(), 0)
+        table.hash([start, end].concat().as_bytes(), 0)
     }
 
     /// The code of an id. A code that a rename gave another id is passed over.
@@ -299,14 +299,15 @@ impl Document {
         });
         table.find(table.hash(id, 0), |code| {
             let (start, end) = self.parts(cell(ID, code));
-            id.strip_prefix(start) == Some(end) && !self.renamed.contains_key(&code)
+            id.strip_prefix(start.as_bytes()) == Some(end.as_bytes())
+                && !self.renamed.contains_key(&code)
         })
     }
 
     /// Adds an id that `find_id` does not find.
     pub(crate) fn add_id(&mut self, id: &[u8]) -> u32 {
         let code = self.id_count() as u32;
-        self.more_ids.push(id.to_vec());
+        self.more_ids.push(string_of(id));
         if let Some(mut table) = self.id_table.take() {
             table.enter(code, |table, code| self.id_hash(table, code));
             self.id_table = table.into();

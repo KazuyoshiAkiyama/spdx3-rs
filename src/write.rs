@@ -17,7 +17,7 @@ pub enum JsonForm {
     /// Numbers with the digits of the input, keys in the order of the input.
     #[default]
     Source,
-    /// The bytes of `JSON.stringify(JSON.parse(input))` of JavaScript: `1.0` becomes `1`, `1e400` becomes `null`, and keys that are whole numbers come first.
+    /// The bytes of `JSON.stringify(JSON.parse(input))` of JavaScript, but for lone surrogates, which became U+FFFD: `1.0` becomes `1`, `1e400` becomes `null`, and keys that are whole numbers come first.
     ///
     /// Unstable: it can change before version 1.0.
     JavaScript,
@@ -276,8 +276,8 @@ impl Document {
                     && self.base.has_plain_ids()
                 {
                     out.push(b'"');
-                    out.extend_from_slice(start);
-                    out.extend_from_slice(end);
+                    out.extend_from_slice(start.as_bytes());
+                    out.extend_from_slice(end.as_bytes());
                     out.push(b'"');
                 } else {
                     write_string(out, start, end);
@@ -321,7 +321,7 @@ impl Document {
             }
             new_line(out, options.indent, depth + 1);
             if key != NONE {
-                write_string(out, self.keys.bytes(key), b"");
+                write_string(out, self.keys.name(key), "");
                 out.push(b':');
                 if options.indent > 0 {
                     out.push(b' ');
@@ -349,28 +349,23 @@ fn new_line(out: &mut Vec<u8>, indent: u8, depth: usize) {
 /// ```
 pub fn json_string(text: &str) -> String {
     let mut out = Vec::with_capacity(text.len() + 2);
-    write_string(&mut out, text.as_bytes(), b"");
+    write_string(&mut out, text, "");
     String::from_utf8(out).expect("the escapes are ASCII")
 }
 
-pub fn write_string(out: &mut Vec<u8>, start: &[u8], end: &[u8]) {
+pub fn write_string(out: &mut Vec<u8>, start: &str, end: &str) {
     out.push(b'"');
-    escape(out, start);
-    escape(out, end);
+    escape(out, start.as_bytes());
+    escape(out, end.as_bytes());
     out.push(b'"');
 }
 
-/// Appends the inside of a JSON string with the escapes of `JSON.stringify`. `text` is as in `Event`.
-pub fn escape(out: &mut Vec<u8>, text: &[u8]) {
+/// Appends the inside of a JSON string with the escapes of `JSON.stringify`.
+fn escape(out: &mut Vec<u8>, text: &[u8]) {
     let (mut at, mut copied) = (0, 0);
     loop {
-        at = block::escape_stop(text, at);
+        at = block::string_stop(text, at, &mut true);
         let Some(&byte) = text.get(at) else { break };
-        let surrogate = byte == 0xed && text[at + 1] >= 0xa0;
-        if byte == 0xed && !surrogate {
-            at += 3;
-            continue;
-        }
         out.extend_from_slice(&text[copied..at]);
         let short = match byte {
             b'"' | b'\\' => Some(byte),
@@ -384,23 +379,18 @@ pub fn escape(out: &mut Vec<u8>, text: &[u8]) {
         if let Some(short) = short {
             out.extend([b'\\', short]);
         } else {
-            let unit = if surrogate {
-                0xd000 | u16::from(text[at + 1] & 63) << 6 | u16::from(text[at + 2] & 63)
-            } else {
-                u16::from(byte)
-            };
-            out.extend_from_slice(format!("\\u{unit:04x}").as_bytes());
+            out.extend_from_slice(format!("\\u{byte:04x}").as_bytes());
         }
-        at += if surrogate { 3 } else { 1 };
+        at += 1;
         copied = at;
     }
     out.extend_from_slice(&text[copied..]);
 }
 
 /// The number of a key that JavaScript lists before the other keys. It is never `u32::MAX`.
-pub fn array_index(key: &[u8]) -> Option<u32> {
-    let index: u32 = std::str::from_utf8(key).ok()?.parse().ok()?;
-    (index != u32::MAX && index.to_string().as_bytes() == key).then_some(index)
+pub fn array_index(key: &str) -> Option<u32> {
+    let index: u32 = key.parse().ok()?;
+    (index != u32::MAX && index.to_string() == key).then_some(index)
 }
 
 #[cfg(test)]

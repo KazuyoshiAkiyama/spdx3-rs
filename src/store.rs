@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use crate::block::escape_stop;
+use crate::block::string_stop;
 use crate::build::{Keys, Role};
 use crate::change::Revision;
 use crate::column::{Bits, Column};
@@ -72,15 +72,20 @@ pub fn prefix_length(id: &[u8]) -> usize {
     cut.map_or(0, |at| at + 1)
 }
 
+/// A string of an `Event`.
+pub fn string_of(text: &[u8]) -> String {
+    String::from_utf8(text.to_vec()).expect("the strings of events are UTF-8")
+}
+
 pub struct Strings {
     pub count: usize,
     pub starts: Column,
-    pub bytes: Vec<u8>,
+    pub text: String,
 }
 
 impl Strings {
-    pub fn get(&self, at: usize) -> &[u8] {
-        &self.bytes[self.starts.range(at)]
+    pub fn get(&self, at: usize) -> &str {
+        &self.text[self.starts.range(at)]
     }
 }
 
@@ -204,8 +209,8 @@ pub struct Base {
 impl Base {
     pub fn has_plain_ids(&self) -> bool {
         *self.plain_ids.get_or_init(|| {
-            let is_plain = |bytes: &[u8]| escape_stop(bytes, 0) == bytes.len();
-            is_plain(&self.prefixes.bytes) && is_plain(&self.tails.bytes)
+            let is_plain = |text: &str| string_stop(text.as_bytes(), 0, &mut true) == text.len();
+            is_plain(&self.prefixes.text) && is_plain(&self.tails.text)
         })
     }
 }
@@ -237,6 +242,8 @@ impl Root {
 pub struct ReadReport {
     /// Bytes that are not UTF-8 were read as U+FFFD.
     pub replaced_utf8: bool,
+    /// Halves of a character that has two in UTF-16, each written as an escape such as `\ud800` without the other one. In strings and names, each was read as U+FFFD.
+    pub replaced_surrogates: u64,
     /// Numbers whose value changes in a 64-bit floating-point number and back. [`JsonForm::Source`](crate::JsonForm::Source) keeps them, and [`JsonForm::JavaScript`](crate::JsonForm::JavaScript) does not.
     pub inexact_numbers: u64,
     /// `@context` is the official one of a version in [`schema::VERSIONS`]. With another context, names and ids can stand for something else: they are not expanded.
@@ -293,8 +300,8 @@ pub struct Document {
     pub(crate) moved_values: Vec<Spot>,
     pub(crate) grown: Vec<Grown>,
     /// The strings that edits brought. Their codes follow those of `base`.
-    pub(crate) more_texts: Vec<Vec<u8>>,
-    pub(crate) more_ids: Vec<Vec<u8>>,
+    pub(crate) more_texts: Vec<String>,
+    pub(crate) more_ids: Vec<String>,
     pub(crate) more_bytes: usize,
     /// No change was ever made, so the tables hold nothing that was undone.
     pub(crate) is_as_read: bool,
@@ -492,8 +499,7 @@ impl Document {
 
     pub(crate) fn is_of(&self, top: Spot, class: &str) -> bool {
         self.types(top)
-            .filter_map(|word| std::str::from_utf8(self.parts(word).0).ok())
-            .any(|name| schema::is_subclass(name, class))
+            .any(|word| schema::is_subclass(self.parts(word).0, class))
     }
 
     /// The object of a node, or None after its removal.
@@ -562,21 +568,20 @@ impl Document {
     }
 
     /// The two parts of the string of a leaf.
-    pub(crate) fn parts(&self, word: u32) -> (&[u8], &[u8]) {
+    pub(crate) fn parts(&self, word: u32) -> (&str, &str) {
         let (base, code) = (&*self.base, payload(word));
         if kind(word) != ID {
-            let more = || &self.more_texts[code - base.texts.count][..];
             let text = if code < base.texts.count {
                 base.texts.get(code)
             } else {
-                more()
+                &self.more_texts[code - base.texts.count]
             };
-            (text, b"")
+            (text, "")
         } else if code < base.tails.count {
             let prefix = base.prefixes.get(base.prefix_of.get(code) as usize);
             (prefix, base.tails.get(code))
         } else {
-            (&self.more_ids[code - base.tails.count], b"")
+            (&self.more_ids[code - base.tails.count], "")
         }
     }
 
@@ -631,7 +636,7 @@ impl Document {
         let ids = self.children(object).filter(|&(key, value)| {
             key != NONE && self.keys.role(key) == Role::Id && kind(self.word(value)) == ID
         });
-        ids.max_by_key(|&(key, _)| self.keys.bytes(key) == b"spdxId")
+        ids.max_by_key(|&(key, _)| self.keys.name(key) == "spdxId")
             .map(|(_, value)| value)
     }
 
@@ -650,7 +655,7 @@ impl Document {
 
     /// The text of a number, of true or of false.
     pub(crate) fn literal(&self, word: u32) -> &str {
-        std::str::from_utf8(self.parts(word).0).unwrap_or_default()
+        self.parts(word).0
     }
 
     /// A leaf with the code that its id has now.
@@ -692,7 +697,7 @@ impl Children<'_> {
     /// In the order of JavaScript, where keys that are array indexes come first.
     pub fn sorted(mut self) -> Self {
         let keys = &self.document.keys;
-        let index = |&(key, _): &(u32, Spot)| array_index(keys.bytes(key)).unwrap_or(u32::MAX);
+        let index = |&(key, _): &(u32, Spot)| array_index(keys.name(key)).unwrap_or(u32::MAX);
         if self.clone().any(|member| index(&member) != u32::MAX) {
             self.rest = self.by_ref().collect();
             self.rest.sort_by_key(index);

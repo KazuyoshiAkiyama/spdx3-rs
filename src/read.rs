@@ -144,7 +144,7 @@ impl PartialEq for ReadError {
     }
 }
 
-/// The parts of a JSON text in its order. Strings and keys are UTF-8, except that a lone surrogate is 3 bytes in the same scheme.
+/// The parts of a JSON text in its order. Strings and keys are UTF-8, but bytes, because a check of each one would take a tenth of the time to read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Event<'a> {
     StartObject,
@@ -168,6 +168,8 @@ pub trait Consumer {
 pub struct Counts {
     /// Bytes that are not UTF-8 became U+FFFD.
     pub replaced_utf8: bool,
+    /// Lone surrogates, each of which became U+FFFD.
+    pub replaced_surrogates: u64,
     /// Numbers whose value an `f64` does not keep.
     pub inexact_numbers: u64,
 }
@@ -228,7 +230,7 @@ pub struct Parser {
     /// The start of a token that the last piece cut.
     pending: Vec<u8>,
     token: Token,
-    unescaped: Vec<u8>,
+    unescaped: String,
     counts: Counts,
 }
 
@@ -247,7 +249,7 @@ impl Parser {
             open: Vec::new(),
             pending: Vec::new(),
             token: Token::new(0),
-            unescaped: Vec::new(),
+            unescaped: String::new(),
             counts: Counts::default(),
         }
     }
@@ -430,11 +432,12 @@ impl Parser {
             inside
         } else {
             self.unescaped.clear();
-            self.counts.replaced_utf8 |=
-                unescape(&mut self.unescaped, inside).map_err(|at| ReadError::Syntax {
+            unescape(&mut self.unescaped, inside, &mut self.counts).map_err(|at| {
+                ReadError::Syntax {
                     offset: offset + 1 + at as u64,
-                })?;
-            &self.unescaped
+                }
+            })?;
+            self.unescaped.as_bytes()
         };
         self.token
             .check(text.len() as u64, Limit::StringBytes, STRING_BYTES)?;
@@ -448,41 +451,41 @@ impl Parser {
     }
 }
 
-/// Appends the text that the inside of a JSON string stands for, and tells whether it replaced bytes that are not UTF-8.
+/// Appends the text that the inside of a JSON string stands for, and counts what it replaced.
 /// The error is the place of a wrong escape.
-fn unescape(out: &mut Vec<u8>, inside: &[u8]) -> Result<bool, usize> {
-    let mut replaced = false;
+fn unescape(out: &mut String, inside: &[u8], counts: &mut Counts) -> Result<(), usize> {
     let mut at = 0;
     loop {
         let rest = &inside[at..];
         let plain = rest.iter().position(|&byte| byte == b'\\');
         let plain = &rest[..plain.unwrap_or(rest.len())];
         let text = String::from_utf8_lossy(plain);
-        replaced |= matches!(text, Cow::Owned(_));
-        out.extend_from_slice(text.as_bytes());
+        counts.replaced_utf8 |= matches!(text, Cow::Owned(_));
+        out.push_str(&text);
         at += plain.len();
         let Some(&escape) = inside.get(at + 1) else {
-            return Ok(replaced);
+            return Ok(());
         };
         let mut length = 2;
         match escape {
-            b'"' | b'\\' | b'/' => out.push(escape),
-            b'b' => out.push(8),
-            b'f' => out.push(12),
-            b'n' => out.push(b'\n'),
-            b'r' => out.push(b'\r'),
-            b't' => out.push(b'\t'),
+            b'"' | b'\\' | b'/' => out.push(escape.into()),
+            b'b' => out.push('\x08'),
+            b'f' => out.push('\x0c'),
+            b'n' => out.push('\n'),
+            b'r' => out.push('\r'),
+            b't' => out.push('\t'),
             b'u' => {
                 let first = unit(&inside[at..]).ok_or(at)?;
-                let second = unit(&inside[at + 6..]).filter(|_| (0xd800..0xdc00).contains(&first));
                 length = 6;
-                match second {
-                    Some(second @ 0xdc00..0xe000) => {
-                        push_code(out, 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00));
+                let code = match (first, unit(&inside[at + 6..])) {
+                    (0xd800..0xdc00, Some(second @ 0xdc00..0xe000)) => {
                         length = 12;
+                        0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
                     }
-                    _ => push_code(out, first),
-                }
+                    _ => first,
+                };
+                counts.replaced_surrogates += u64::from((0xd800..0xe000).contains(&code));
+                out.push(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
             }
             _ => return Err(at),
         }
@@ -498,17 +501,6 @@ fn unit(text: &[u8]) -> Option<u32> {
     })
 }
 
-fn push_code(out: &mut Vec<u8>, code: u32) {
-    match char::from_u32(code) {
-        Some(char) => out.extend_from_slice(char.encode_utf8(&mut [0; 4]).as_bytes()),
-        None => out.extend([
-            0xe0 | (code >> 12) as u8,
-            0x80 | (code >> 6 & 63) as u8,
-            0x80 | (code & 63) as u8,
-        ]),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,9 +513,10 @@ mod tests {
 
     impl Consumer for Log {
         fn event(&mut self, event: Event<'_>, _: u64) -> Result<(), ReadError> {
+            let shown = |text| std::str::from_utf8(text).unwrap().escape_debug();
             let line = match event {
-                Event::Key(text) => format!("key {}", text.escape_ascii()),
-                Event::Text(text) => format!("text {}", text.escape_ascii()),
+                Event::Key(text) => format!("key {}", shown(text)),
+                Event::Text(text) => format!("text {}", shown(text)),
                 Event::Number(text) => format!("number {text}"),
                 other => format!("{other:?}"),
             };
@@ -665,6 +658,7 @@ mod tests {
             let (events, _) = read_whole(decoded.as_bytes()).unwrap();
             let counts = Counts {
                 replaced_utf8: matches!(decoded, Cow::Owned(_)),
+                replaced_surrogates: decoded.matches("\\ud800").count() as u64,
                 inexact_numbers: 0,
             };
             replaced += u32::from(counts.replaced_utf8);
@@ -674,21 +668,28 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_surrogate_is_three_bytes_and_a_pair_is_four() {
-        for (text, bytes) in [
-            (r#""\ud800""#, "\\xed\\xa0\\x80"),
-            (r#""\uDFFFx""#, "\\xed\\xbf\\xbfx"),
-            (r#""\ud83d\ude00""#, "\\xf0\\x9f\\x98\\x80"),
-            (r#""\ud83d\udfff""#, "\\xf0\\x9f\\x9f\\xbf"),
-            (r#""\ude00\ud83d""#, "\\xed\\xb8\\x80\\xed\\xa0\\xbd"),
-            (
-                r#""\ud83d\ud83d\ude00""#,
-                "\\xed\\xa0\\xbd\\xf0\\x9f\\x98\\x80",
-            ),
-            (r#""\ud83d\n""#, "\\xed\\xa0\\xbd\\n"),
+    fn a_lone_surrogate_is_replaced_and_counted() {
+        for (inside, expected, count) in [
+            (r"\ud800", "\u{fffd}", 1),
+            (r"\uDFFFx", "\u{fffd}x", 1),
+            (r"\ud83d\ude00", "\u{1f600}", 0),
+            (r"\ud83d\udfff", "\u{1f7ff}", 0),
+            (r"\ude00\ud83d", "\u{fffd}\u{fffd}", 2),
+            (r"\ud83d\ud83d\ude00", "\u{fffd}\u{1f600}", 1),
+            (r"\ud83d\n", "\u{fffd}\n", 1),
+            (r"\ud83dude00", "\u{fffd}ude00", 1),
+            (r"\\ud83d", r"\ud83d", 0),
+            (r"\ufffd", "\u{fffd}", 0),
         ] {
-            let (events, _) = read_whole(text.as_bytes()).unwrap();
-            assert_eq!(events, format!("text {bytes}\n"), "{text}");
+            let text = format!(r#"{{"{inside}":"{inside}"}}"#);
+            let expected = expected.escape_debug();
+            let expected = format!("StartObject\nkey {expected}\ntext {expected}\nEndObject\n");
+            for length in [text.len(), 5, 1] {
+                let (events, counts) = read(text.as_bytes().chunks(length)).unwrap();
+                assert_eq!(events, expected);
+                assert_eq!(counts.replaced_surrogates, 2 * count, "{text}");
+                assert!(!counts.replaced_utf8);
+            }
         }
     }
 

@@ -85,13 +85,13 @@ impl Hits {
 }
 
 /// The strings of `Base` whose lower case is not that of their ASCII letters.
-pub struct Lowered(Vec<(u32, Vec<u8>)>);
+pub struct Lowered(Vec<(u32, String)>);
 
 impl Lowered {
     fn new(base: &Base) -> Lowered {
         let mut found = Vec::new();
-        let mut add = |word, text: &[u8]| {
-            let lower = lower(text);
+        let mut add = |word, text: &str| {
+            let lower = text.to_lowercase();
             if !lower.eq_ignore_ascii_case(text) {
                 found.push((word, lower));
             }
@@ -128,31 +128,21 @@ impl Lowered {
 fn each_wide(strings: &Strings, mut visit: impl FnMut(usize)) {
     for (part, ..) in strings.starts.parts(0..strings.count) {
         let bytes = strings.starts.get(part.start)..strings.starts.get(part.end);
-        if !strings.bytes[bytes.start as usize..bytes.end as usize].is_ascii() {
+        if !strings.text.as_bytes()[bytes.start as usize..bytes.end as usize].is_ascii() {
             part.filter(|&at| !strings.get(at).is_ascii())
                 .for_each(&mut visit);
         }
     }
 }
 
-/// The lower case, a final sigma as in JavaScript. Halves of characters stay as they are.
-fn lower(text: &[u8]) -> Vec<u8> {
-    let mut lower = Vec::with_capacity(text.len());
-    for chunk in text.utf8_chunks() {
-        lower.extend_from_slice(chunk.valid().to_lowercase().as_bytes());
-        lower.extend_from_slice(chunk.invalid());
-    }
-    lower
-}
-
 /// Calls `hit` for each string that holds the needle, with ASCII letters equal in both cases.
-fn scan(strings: &Strings, needle: &[u8], mut hit: impl FnMut(usize)) {
-    let (bytes, starts) = (&strings.bytes, &strings.starts);
+fn scan(strings: &Strings, needle: &str, mut hit: impl FnMut(usize)) {
+    let (bytes, starts) = (strings.text.as_bytes(), &strings.starts);
     let (mut from, mut string) = (0, 0);
     // In parts, because V8 puts its faster code of a function in place only at the next call.
     while from + needle.len() <= bytes.len() {
         let end = bytes.len().min(from + (1 << 16) + needle.len());
-        let Some(found) = find_text(&bytes[..end], from, needle) else {
+        let Some(found) = find_text(&bytes[..end], from, needle.as_bytes()) else {
             from = end + 1 - needle.len();
             continue;
         };
@@ -175,7 +165,7 @@ impl Document {
     ///
     /// The time can grow with the product of both lengths if a long text almost fits at many places, as among many equal letters.
     pub fn find(&self, text: &str) -> Hits {
-        let needle = lower(text.as_bytes());
+        let needle = text.to_lowercase();
         let base = &self.base;
         let mut hits = Hits {
             revision: self.revision(),
@@ -192,7 +182,7 @@ impl Document {
         scan(&base.texts, &needle, |text| hits.texts.set(text));
         self.find_ids(&needle, &mut hits.ids);
         let lowered = self.lowered.get_or_init(|| Arc::new(Lowered::new(base)));
-        let holds = |text: &[u8]| find_text(text, 0, &needle).is_some();
+        let holds = |text: &str| find_text(text.as_bytes(), 0, needle.as_bytes()).is_some();
         for (word, _) in lowered.0.iter().filter(|(_, text)| holds(text)) {
             match kind(*word) {
                 ID => hits.ids.set(payload(*word)),
@@ -203,7 +193,10 @@ impl Document {
             (&self.more_texts, base.texts.count, &mut hits.texts),
             (&self.more_ids, base.tails.count, &mut hits.ids),
         ] {
-            for (at, _) in (first..).zip(more).filter(|(_, text)| holds(&lower(text))) {
+            for (at, _) in (first..)
+                .zip(more)
+                .filter(|(_, text)| holds(&text.to_lowercase()))
+            {
                 bits.set(at);
             }
         }
@@ -234,10 +227,10 @@ impl Document {
         }
     }
 
-    fn find_ids(&self, needle: &[u8], hits: &mut Bits) {
+    fn find_ids(&self, needle: &str, hits: &mut Bits) {
         let base = &self.base;
         // Only the start of an id has `/` or `#`, and it ends with the last one of them.
-        let (head, rest) = needle.split_at(prefix_length(needle));
+        let (head, rest) = needle.split_at(prefix_length(needle.as_bytes()));
         if head.is_empty() {
             scan(&base.tails, needle, |id| hits.set(id));
         }
@@ -247,7 +240,8 @@ impl Document {
         if !head.is_empty() {
             scan(&base.prefixes, head, |prefix| {
                 let text = base.prefixes.get(prefix);
-                if text[text.len() - head.len()..].eq_ignore_ascii_case(head) {
+                let text = text.as_bytes();
+                if text[text.len() - head.len()..].eq_ignore_ascii_case(head.as_bytes()) {
                     ends.set(prefix);
                 }
             });
@@ -259,9 +253,9 @@ impl Document {
                 continue;
             }
             for (id, prefix) in part.clone().zip(base.prefix_of.numbers(part)) {
-                let starts = |tail: &[u8]| {
-                    let start = tail.get(..rest.len());
-                    start.is_some_and(|start| start.eq_ignore_ascii_case(rest))
+                let starts = |tail: &str| {
+                    let start = tail.as_bytes().get(..rest.len());
+                    start.is_some_and(|start| start.eq_ignore_ascii_case(rest.as_bytes()))
                 };
                 if whole.has(prefix as usize)
                     || ends.has(prefix as usize) && starts(base.tails.get(id))

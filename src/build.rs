@@ -3,7 +3,6 @@
 
 //! Turns the events of the parser into the tables of a document.
 
-use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::{Arc, OnceLock};
 
@@ -37,8 +36,6 @@ impl Role {
 pub struct Keys {
     names: Interner,
     roles: Vec<Role>,
-    /// The names with a lone surrogate, which `str` cannot hold.
-    lossy: BTreeMap<u32, String>,
     shapes: Interner,
 }
 
@@ -47,7 +44,6 @@ impl Keys {
         Keys {
             names: Interner::new(),
             roles: Vec::new(),
-            lossy: BTreeMap::new(),
             shapes: Interner::new(),
         }
     }
@@ -61,16 +57,13 @@ impl Keys {
         }
         let code = self.names.code(name, 0)?;
         if code as usize == self.roles.len() {
-            let text = String::from_utf8_lossy(name);
-            self.roles.push(match &*text {
+            let role = match self.name(code) {
                 "type" => Role::Type,
                 "spdxId" | "@id" => Role::Id,
                 key if schema::is_reference(key) => Role::Reference,
                 _ => Role::Other,
-            });
-            if let std::borrow::Cow::Owned(text) = text {
-                self.lossy.insert(code, text);
-            }
+            };
+            self.roles.push(role);
         }
         Ok(code)
     }
@@ -81,7 +74,7 @@ impl Keys {
 
     /// Takes in the names of other keys, but not their shapes.
     pub fn add_names(&mut self, other: &Keys) -> Result<(), Limit> {
-        (0..other.len() as u32).try_for_each(|key| self.code(other.bytes(key)).map(drop))
+        (0..other.len() as u32).try_for_each(|key| self.code(other.name(key).as_bytes()).map(drop))
     }
 
     pub fn find(&self, name: &str) -> Option<u32> {
@@ -92,15 +85,8 @@ impl Keys {
         self.roles[key as usize]
     }
 
-    pub fn bytes(&self, key: u32) -> &[u8] {
-        self.names.text(key)
-    }
-
     pub fn name(&self, key: u32) -> &str {
-        match std::str::from_utf8(self.bytes(key)) {
-            Ok(name) => name,
-            Err(_) => &self.lossy[&key],
-        }
+        std::str::from_utf8(self.names.text(key)).expect("it was a string")
     }
 
     /// The code of a list of keys, each as 4 bytes.
@@ -114,7 +100,6 @@ impl Keys {
     pub fn truncate(&mut self, names: usize, shapes: usize) {
         self.names.truncate(names);
         self.roles.truncate(names);
-        self.lossy.split_off(&(names as u32));
         self.shapes.truncate(shapes);
     }
 
@@ -441,10 +426,11 @@ impl Strings {
     fn of_ids(interner: Interner) -> (Strings, Column) {
         let (mut bytes, starts, besides) = interner.into_parts();
         bytes.shrink_to_fit();
+        let text = String::from_utf8(bytes).expect("these were strings");
         let strings = Strings {
             count: starts.len() - 1,
             starts: starts.into_iter().collect(),
-            bytes,
+            text,
         };
         (strings, besides.into_iter().collect())
     }
@@ -606,6 +592,7 @@ impl Reader {
         }
         document.report = ReadReport {
             replaced_utf8: counts.replaced_utf8,
+            replaced_surrogates: counts.replaced_surrogates,
             inexact_numbers: counts.inexact_numbers,
             standard_context: document.has_standard_context(),
         };

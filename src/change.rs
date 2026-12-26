@@ -16,7 +16,7 @@ use crate::value::NodeId;
 
 /// A list of changes that a document makes together, or not at all.
 ///
-/// Values are given as JSON; [`json_string`](crate::json_string) makes the JSON of a string. A wrong one is an error of [`Document::apply`].
+/// Values are given as JSON; [`json_string`](crate::json_string) makes the JSON of a string. A wrong one is an error of [`Document::apply`]. A lone surrogate in it, such as `\ud800`, becomes U+FFFD.
 ///
 /// ```
 /// use spdx3_rs::{Change, Document, json_string};
@@ -226,7 +226,7 @@ impl Codes for Document {
     fn text(&mut self, text: &[u8]) -> Result<u32, Limit> {
         let code = self.base.texts.count + self.more_texts.len();
         self.check_room(code, text)?;
-        self.more_texts.push(text.to_vec());
+        self.more_texts.push(string_of(text));
         Ok(code as u32)
     }
 
@@ -479,7 +479,7 @@ impl Document {
             return Err(Limit::Strings);
         }
         let base = &self.base;
-        let read = [&base.texts, &base.tails, &base.prefixes].map(|strings| strings.bytes.len());
+        let read = [&base.texts, &base.tails, &base.prefixes].map(|strings| strings.text.len());
         let read = read.into_iter().max().unwrap_or_default();
         if text.len() > TEXT_BYTES.saturating_sub(read + self.more_bytes) {
             return Err(Limit::TextBytes);
