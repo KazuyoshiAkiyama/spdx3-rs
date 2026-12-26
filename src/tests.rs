@@ -929,6 +929,21 @@ fn use_all(mut document: Document) {
 }
 
 #[test]
+fn an_image_without_its_end_is_an_error() {
+    // The last column holds one number again and again, and its first distance needs two bytes.
+    let nodes = (0..200).map(|node| match node {
+        ..100 => format!(r#"{{"a":"{node}"}}"#),
+        _ => r#"{"b":"x","c":"0"}"#.to_owned(),
+    });
+    let nodes: Vec<_> = nodes.collect();
+    let image = graph(&nodes).to_image();
+    for length in 0..image.len() {
+        let error = Document::from_image(&image[..length]).unwrap_err();
+        assert_eq!(error, ImageError::Damaged, "{length}");
+    }
+}
+
+#[test]
 fn a_damaged_image_is_an_error_or_a_document_that_works() {
     let mut random = Random(22);
     let mut maker = Maker(Random(23));

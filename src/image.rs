@@ -180,6 +180,16 @@ impl<'a> Input<'a> {
         Ok(*last)
     }
 
+    /// Passes over at most `most` zeros, each of which `push_near` wrote for a number that is the same again.
+    #[inline(always)]
+    fn zeros(&mut self, most: usize) -> usize {
+        let next = &self.0[..most.min(self.0.len())];
+        let zeros = next.iter().position(|&byte| byte != 0);
+        let count = zeros.unwrap_or(next.len());
+        self.0 = &self.0[count..];
+        count
+    }
+
     fn take(&mut self, length: usize) -> Read<&'a [u8]> {
         let (taken, rest) = self.0.split_at_checked(length).ok_or(ImageError::Damaged)?;
         self.0 = rest;
@@ -430,9 +440,12 @@ impl Document {
                 first += rows;
                 let end = if leaf == ID { tails.count } else { texts.count };
                 let mut last = 0;
-                for _ in 0..rows {
+                let mut left = rows as usize;
+                while left > 0 {
                     let code = input.near(&mut last, end)?;
-                    values.push(code);
+                    let same = 1 + input.zeros(left - 1);
+                    values.push_same(code, same);
+                    left -= same;
                     if leaf == LITERAL {
                         literals.set(code as usize);
                     } else if is_own_id {

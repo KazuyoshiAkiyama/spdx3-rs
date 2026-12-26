@@ -46,14 +46,27 @@ impl Packer {
         }
     }
 
+    /// Adds a number `count` times.
+    #[inline(always)]
+    pub fn push_same(&mut self, number: u32, mut count: usize) {
+        while count > 0 {
+            if self.length == 0 && count >= BLOCK {
+                self.column.push_block(number, 0);
+                count -= BLOCK;
+            } else {
+                self.push(number);
+                count -= 1;
+            }
+        }
+    }
+
     #[inline(never)]
     fn close_block(&mut self) {
         let numbers = &self.open[..self.length];
-        let Column { blocks, bits: out } = &mut self.column;
         let low = numbers.iter().copied().min().unwrap_or(0);
         let all = numbers.iter().fold(0, |all, number| all | (number - low));
         let width = 32 - all.leading_zeros();
-        blocks.push([low, (out.len() as u32 / 16) << 6 | width]);
+        self.column.push_block(low, width);
         let mut bits = [0; BLOCK * 4 + 8];
         let (mut word, mut filled, mut at) = (0u64, 0, 0);
         for number in numbers {
@@ -66,7 +79,9 @@ impl Packer {
                 at += 4;
             }
         }
-        out.extend_from_slice(&bits[..at + filled.div_ceil(8) as usize]);
+        self.column
+            .bits
+            .extend_from_slice(&bits[..at + filled.div_ceil(8) as usize]);
         self.length = 0;
     }
 
@@ -97,6 +112,12 @@ fn span(head: u32) -> u32 {
 }
 
 impl Column {
+    /// Adds a block whose bits go to the end of `bits`.
+    fn push_block(&mut self, low: u32, width: u32) {
+        let start = self.bits.len() as u32 / 16;
+        self.blocks.push([low, start << 6 | width]);
+    }
+
     #[inline(always)]
     pub fn get(&self, at: usize) -> u32 {
         let [low, head] = self.blocks[at / BLOCK];
