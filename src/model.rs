@@ -15,7 +15,6 @@ use crate::*;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Tree {
-    /// The members in the order of the input.
     Object(Vec<(String, Tree)>),
     Array(Vec<Tree>),
     Text(String),
@@ -33,7 +32,6 @@ pub fn parse(json: &[u8]) -> Result<Tree, ReadError> {
 }
 
 impl Tree {
-    /// The JSON of the value.
     pub fn json(&self, form: JsonForm, indent: u8) -> String {
         let mut out = Vec::new();
         let line = match indent {
@@ -82,7 +80,6 @@ impl Tree {
         }
     }
 
-    /// The value under a key.
     pub fn get(&self, key: &str) -> Option<&Tree> {
         let Tree::Object(members) = self else {
             return None;
@@ -480,7 +477,6 @@ pub fn check(document: &Document, nodes: &[Tree]) {
     }
 }
 
-/// The nodes of a JSON text.
 pub fn nodes_of(json: &[u8]) -> Vec<Tree> {
     let whole = parse(json).unwrap();
     match whole.get("@graph") {

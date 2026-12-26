@@ -30,7 +30,7 @@ fn find(bytes: &[u8], from: usize, mut hit: impl FnMut(Block) -> u32) -> usize {
     bytes.len().min(at + hits.trailing_zeros() as usize)
 }
 
-/// The first quote, backslash or control character. These are also the characters that a writer escapes. `ascii` stays true only if every byte before it is ASCII.
+/// The first quote, backslash or control character. `ascii` stays true only if every byte before it is ASCII.
 #[inline(always)]
 pub fn string_stop(bytes: &[u8], from: usize, ascii: &mut bool) -> usize {
     find(bytes, from, |block| {

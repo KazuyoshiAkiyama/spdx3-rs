@@ -72,7 +72,6 @@ pub fn prefix_length(id: &[u8]) -> usize {
     cut.map_or(0, |at| at + 1)
 }
 
-/// A string of an `Event`.
 pub fn string_of(text: &[u8]) -> String {
     String::from_utf8(text.to_vec()).expect("the strings of events are UTF-8")
 }
@@ -242,7 +241,7 @@ impl Root {
 pub struct ReadReport {
     /// Bytes that are not UTF-8 were read as U+FFFD.
     pub replaced_utf8: bool,
-    /// Halves of a character that has two in UTF-16, each written as an escape such as `\ud800` without the other one. In strings and names, each was read as U+FFFD.
+    /// Lone surrogates, such as the escape `\ud800` without its second half. Each was read as U+FFFD, in strings and in names.
     pub replaced_surrogates: u64,
     /// Numbers whose value changes in a 64-bit floating-point number and back. [`JsonForm::Source`](crate::JsonForm::Source) keeps them, and [`JsonForm::JavaScript`](crate::JsonForm::JavaScript) does not.
     pub inexact_numbers: u64,

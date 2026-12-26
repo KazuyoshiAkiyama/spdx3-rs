@@ -27,7 +27,7 @@ pub enum ReadError {
     GraphNotArray,
     /// The root has neither `@graph` nor `type`.
     NoGraphOrType,
-    /// An object has two properties with one name.
+    /// An object has two properties with one name, compared after escapes are resolved and lone surrogates are replaced.
     RepeatedName {
         /// The place in bytes of the second one.
         offset: u64,
@@ -147,7 +147,7 @@ impl PartialEq for ReadError {
     }
 }
 
-/// The parts of a JSON text in its order. Strings and keys are UTF-8, but bytes, because a check of each one would take a tenth of the time to read.
+/// The parts of a JSON text in its order. Strings and keys are bytes that are known to be UTF-8.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Event<'a> {
     StartObject,

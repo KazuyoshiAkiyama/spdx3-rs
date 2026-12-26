@@ -18,8 +18,6 @@ use crate::write::WriteOptions;
 #[derive(Clone, Copy, Default, PartialEq)]
 pub enum Role {
     Type,
-    /// `@type`, which this library does not read as the type.
-    AtType,
     /// `spdxId` or `@id`: the id of the object.
     Id,
     Reference,
@@ -32,15 +30,10 @@ impl Role {
         matches!(self, Role::Id | Role::Reference)
     }
 
-    pub fn holds_types(self) -> bool {
-        matches!(self, Role::Type | Role::AtType)
-    }
-
-    /// The role of what stands deeper: that is not the id or the type of the object.
     pub fn inside(self) -> Role {
         match self {
             Role::Id => Role::Reference,
-            Role::Type | Role::AtType => Role::Other,
+            Role::Type => Role::Other,
             role => role,
         }
     }
@@ -74,7 +67,6 @@ impl Keys {
         if code as usize == self.roles.len() {
             let role = match self.name(code) {
                 "type" => Role::Type,
-                "@type" => Role::AtType,
                 "spdxId" | "@id" => Role::Id,
                 key if schema::is_reference(key) => Role::Reference,
                 _ => Role::Other,
@@ -262,7 +254,7 @@ impl Cells {
 
     fn count_item(&mut self) -> Result<(), Limit> {
         if let Some(open) = self.open.last_mut() {
-            let has_types = open.keys.is_none() && open.role.holds_types();
+            let has_types = open.keys.is_none() && open.role == Role::Type;
             if has_types && open.items as usize == TYPES {
                 return Err(Limit::Types);
             }

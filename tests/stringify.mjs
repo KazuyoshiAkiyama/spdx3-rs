@@ -76,7 +76,7 @@ function repeats(json) {
   return false;
 }
 
-/** Makes a lone surrogate U+FFFD. JSON.stringify writes only those as an escape. */
+/** Makes a lone surrogate U+FFFD. JSON.stringify writes no other escape that starts with `\ud`. */
 const wellFormed = (json) => json.replace(/\\(?:(ud[0-9a-f]{3})|.)/g, (escape, lone) => (lone ? '\ufffd' : escape));
 
 function record(input) {

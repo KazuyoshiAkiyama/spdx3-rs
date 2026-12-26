@@ -29,7 +29,7 @@ pub const NUMBER_CHARS: usize = 64;
 /// This also refuses a document whose `@context` is the official context as an object, which has 257 terms. SPDX 3.0.1 and its JSON schema ask for the URL of the context there.
 pub const PROPERTIES: usize = 256;
 
-/// Items of the array that is the value of `type` or `@type`, in each object.
+/// Items of the array that is the value of `type`, in each object.
 pub const TYPES: usize = 100;
 
 /// Different names of properties in the whole document, those of the root and `@graph` itself included. A name that was read or that a change brought counts also when no object has it any more.

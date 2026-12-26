@@ -263,15 +263,16 @@ impl<'a> Node<'a> {
         Some(Text::new(document, id))
     }
 
-    /// Its class. Of several types, the first one that is known and has none of its subclasses beside it, else the first.
+    /// Its class, from `type`; `@type` is not read. Of several types, the first one that is known and has none of its subclasses beside it, else the first.
     pub fn class(self) -> Option<Text<'a>> {
         let text = |word| Text::new(self.document, word);
         let types: Vec<_> = self.document.types(self.top()).map(text).collect();
-        // A type is stored in one part.
         let is_primary = |text: &&Text<'_>| {
-            let name = text.start;
-            let is_above =
-                |other: &Text<'_>| other.start != name && schema::is_subclass(other.start, name);
+            let name = &*text.to_str();
+            let is_above = |other: &Text<'_>| {
+                let other = &*other.to_str();
+                other != name && schema::is_subclass(other, name)
+            };
             schema::is_known(name) && !types.iter().any(is_above)
         };
         types.iter().find(is_primary).or(types.first()).copied()

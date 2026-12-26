@@ -17,7 +17,7 @@ pub enum JsonForm {
     /// Numbers with the digits of the input, keys in the order of the input.
     #[default]
     Source,
-    /// The bytes of `JSON.stringify(JSON.parse(input))` of JavaScript, but for lone surrogates, which became U+FFFD: `1.0` becomes `1`, `1e400` becomes `null`, and keys that are whole numbers come first.
+    /// The bytes of `JSON.stringify(JSON.parse(input))` of JavaScript, but with U+FFFD for each lone surrogate: `1.0` becomes `1`, `1e400` becomes `null`, and keys that are whole numbers come first.
     ///
     /// Unstable: it can change before version 1.0.
     JavaScript,

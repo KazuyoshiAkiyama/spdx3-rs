@@ -434,7 +434,7 @@ impl Document {
                 };
                 self.grown.push(Grown { before, last });
                 let grown = self.push_cells(&[cell(GROWN, self.grown.len() as u32 - 1)])?;
-                if role.holds_types() && self.children(grown).len() > TYPES {
+                if role == Role::Type && self.children(grown).len() > TYPES {
                     return Err(Limit::Types.into());
                 }
                 self.with_member(top, &key, Some(grown))?

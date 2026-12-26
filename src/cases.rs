@@ -9,7 +9,6 @@ pub struct Case {
     pub input: String,
     /// What JavaScript writes for it without an indent and with 2 spaces, or None if `JSON.parse` refuses it or a name is repeated.
     pub written: Option<[String; 2]>,
-    /// An object has a name twice.
     pub repeats: bool,
 }
 
