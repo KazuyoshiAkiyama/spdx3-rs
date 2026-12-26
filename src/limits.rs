@@ -15,7 +15,7 @@ pub const DEPTH: usize = 64;
 /// Bytes of one string.
 pub const STRING_BYTES: usize = 4 << 20;
 
-/// Bytes of the id of one object, which is the string that is the value of its `spdxId` or `@id`. A string that refers to an id has only the limit of [`STRING_BYTES`]. What a change inserts there as an item has this limit too.
+/// Bytes of the id of one object, which is the string that is the value of its `spdxId` or `@id`. A string that refers to an id has only the limit of [`STRING_BYTES`].
 pub const ID_BYTES: usize = 32 << 10;
 
 /// Bytes of the name of one property.
@@ -28,6 +28,9 @@ pub const NUMBER_CHARS: usize = 64;
 ///
 /// This also refuses a document whose `@context` is the official context as an object, which has 257 terms. SPDX 3.0.1 and its JSON schema ask for the URL of the context there.
 pub const PROPERTIES: usize = 256;
+
+/// Items of the array that is the value of `type` or `@type`, in each object.
+pub const TYPES: usize = 100;
 
 /// Different names of properties in the whole document, those of the root and `@graph` itself included. A name that was read or that a change brought counts also when no object has it any more.
 pub const NAMES: usize = 4_096;

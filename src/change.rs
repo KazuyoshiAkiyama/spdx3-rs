@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use crate::build::{Cells, Codes, Keys};
+use crate::build::{Cells, Codes, Keys, Role};
 use crate::find::WrongRevision;
-use crate::limits::{DEPTH, ID_BYTES, NODES, STRINGS, TEXT_BYTES, VALUES};
+use crate::limits::{DEPTH, ID_BYTES, NODES, STRINGS, TEXT_BYTES, TYPES, VALUES};
 use crate::read::{Consumer, Event, Limit, Parser, ReadError};
 use crate::store::*;
 use crate::value::NodeId;
@@ -413,14 +413,16 @@ impl Document {
         let depth = self.node_depth() + 1;
         let slot = match edit {
             Edit::Set(key, json) => {
-                let value = self.value_of(&key, &json, depth)?;
+                let role = self.role_of(&key)?;
+                let value = self.read_value(role, &json, depth)?;
                 self.with_member(top, &key, Some(value))?
             }
             // So a name that is not there needs no room.
             Edit::Unset(key) if self.named(top, &key).is_none() => return Ok(()),
             Edit::Unset(key) => self.with_member(top, &key, None)?,
             Edit::Insert(key, json) => {
-                let last = self.value_of(&key, &json, depth + 1)?;
+                let role = self.role_of(&key)?;
+                let last = self.read_value(role.inside(), &json, depth + 1)?;
                 let before = match self.named(top, &key) {
                     Some(value) => {
                         if kind(self.word(value)) == OBJECT {
@@ -432,6 +434,9 @@ impl Document {
                 };
                 self.grown.push(Grown { before, last });
                 let grown = self.push_cells(&[cell(GROWN, self.grown.len() as u32 - 1)])?;
+                if role.holds_types() && self.children(grown).len() > TYPES {
+                    return Err(Limit::Types.into());
+                }
                 self.with_member(top, &key, Some(grown))?
             }
             Edit::Replace(json) => self.object(&json)?,
@@ -511,17 +516,16 @@ impl Document {
             .try_for_each(|(_, child)| self.check_depth(child, depth + 1))
     }
 
-    /// Reads the value of a property that stands inside `depth` objects and arrays.
-    fn value_of(&mut self, key: &str, json: &str, depth: usize) -> Result<Spot, Refusal> {
+    fn role_of(&mut self, key: &str) -> Result<Role, Limit> {
         let key = self.keys.code(key.as_bytes())?;
-        let cells = Cells::under(self.keys.role(key));
-        self.read_value(cells, json, depth)
+        Ok(self.keys.role(key))
     }
 
-    fn read_value(&mut self, cells: Cells, json: &str, depth: usize) -> Result<Spot, Refusal> {
+    /// Reads a value that stands inside `depth` objects and arrays.
+    fn read_value(&mut self, role: Role, json: &str, depth: usize) -> Result<Spot, Refusal> {
         let mut parser = Parser::at_depth(depth);
         let mut value = ValueReader {
-            cells,
+            cells: Cells::under(role),
             document: self,
         };
         parser.push(json.as_bytes(), &mut value)?;
@@ -532,7 +536,7 @@ impl Document {
 
     /// Reads the object of a node, and gives its place in the pattern.
     fn object(&mut self, json: &str) -> Result<u32, Refusal> {
-        let object = self.read_value(Cells::default(), json, self.node_depth())?;
+        let object = self.read_value(Role::Other, json, self.node_depth())?;
         if kind(self.word(object)) != OBJECT {
             return Err(ReadError::RootNotObject.into());
         }

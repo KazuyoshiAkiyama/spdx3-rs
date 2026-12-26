@@ -274,6 +274,7 @@ impl<'a> Input<'a> {
             }
             ARRAY => {
                 check(depth < DEPTH && rest < VALUES as u64)?;
+                check(rest <= TYPES as u64 || !role.holds_types())?;
                 pattern.extend([cell(ARRAY, rest as u32), 0]);
                 for _ in 0..rest {
                     self.pattern(keys, depth + 1, Role::Other, pattern, leaves)?;

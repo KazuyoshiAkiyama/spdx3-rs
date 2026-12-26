@@ -1002,6 +1002,11 @@ fn names(count: usize) -> String {
     format!(r#"{{"a":[{}]}}"#, objects.join(","))
 }
 
+/// `[START,null,null,...]`
+fn array(start: &str, nulls: usize) -> String {
+    format!("[{start}{}]", ",null".repeat(nulls))
+}
+
 /// For each limit of one node: the text before what the limit is about, and a node that has `more` than the limit allows.
 fn limited(more: usize) -> Vec<(Limit, String, String)> {
     let text = |limit, start: &str, most: usize, end: &str| {
@@ -1013,6 +1018,11 @@ fn limited(more: usize) -> Vec<(Limit, String, String)> {
     };
     let levels = DEPTH - 3 + more;
     let nested = ["[".repeat(levels), "]".repeat(levels)].concat();
+    let types = |name: &str| {
+        let start = format!(r#"{{"{name}":[1{}"#, ",null".repeat(TYPES - 1));
+        let node = format!(r#"{{"{name}":{}}}"#, array("1", TYPES - 1 + more));
+        (Limit::Types, start + ",", node)
+    };
     // Up to the last name.
     let until = |node: String| (node[..=node.rfind(",\"").unwrap()].to_string(), node);
     let (before_property, properties) = until(object_of("k", PROPERTIES + more));
@@ -1037,6 +1047,8 @@ fn limited(more: usize) -> Vec<(Limit, String, String)> {
         ),
         (Limit::Properties, before_property, properties),
         (Limit::Names, before_name, names),
+        types("type"),
+        types("@type"),
     ]
 }
 
@@ -1123,7 +1135,8 @@ fn a_change_refuses_what_is_past_a_limit() {
 fn a_change_refuses_a_document_past_a_limit() {
     type Edit = fn(&mut Change, NodeId, usize);
     let rename: Edit = |change, at, more| _ = change.rename(at, &"x".repeat(ID_BYTES + more));
-    let cases: [(Limit, String, Edit); 6] = [
+    let types = |name: &str| format!(r#"{{"{name}":{}}}"#, array("\"x\"", TYPES - 2));
+    let cases: [(Limit, String, Edit); 10] = [
         (Limit::IdBytes, r#"{"spdxId":"a"}"#.into(), rename),
         (Limit::IdBytes, "{}".into(), rename),
         (Limit::NameBytes, "{}".into(), |change, at, more| {
@@ -1138,6 +1151,18 @@ fn a_change_refuses_a_document_past_a_limit() {
         ),
         (Limit::Names, names(NAMES - 2), |change, at, more| {
             (0..=more).for_each(|n| _ = change.insert(at, &format!("new{n}"), "1"));
+        }),
+        (Limit::Types, types("type"), |change, at, more| {
+            (0..=more).for_each(|_| _ = change.insert(at, "type", "1"));
+        }),
+        (Limit::Types, types("@type"), |change, at, more| {
+            (0..=more).for_each(|_| _ = change.insert(at, "@type", "1"));
+        }),
+        (Limit::Types, "{}".into(), |change, at, more| {
+            _ = change.set(at, "type", &array("1", TYPES - 1 + more));
+        }),
+        (Limit::Types, "{}".into(), |change, at, more| {
+            _ = change.set(at, "@type", &array("1", TYPES - 1 + more));
         }),
         (Limit::Nodes, "{}".into(), |change, _, more| {
             (0..=more).for_each(|_| _ = change.append("{}"));
@@ -1170,6 +1195,28 @@ fn a_change_refuses_a_document_past_a_limit() {
         .unwrap();
     let error = document.apply(Change::new().root(&root(PROPERTIES)).clone());
     assert!(error.unwrap_err().to_string().contains("256 properties"));
+}
+
+/// An array or object below the types is no type, and an item of an array is not the id.
+#[test]
+fn what_stands_deeper_than_a_type_or_an_id_has_no_limit_of_its_own() {
+    let types = array("1", TYPES);
+    let members = object_of("k", TYPES + 1);
+    let long = format!(r#""{}""#, "x".repeat(ID_BYTES + 1));
+    let node = format!(r#"{{"type":[{types},{members}],"@type":{members},"spdxId":[{long}]}}"#);
+    let mut document = graph(&["{}"]);
+    let at = NodeId::from(0);
+    let mut change = Change::new();
+    change
+        .insert(at, "type", &types)
+        .insert(at, "type", &members)
+        .set(at, "@type", &members)
+        .insert(at, "spdxId", &long);
+    document.apply(change).unwrap();
+    let read = graph(&[node]);
+    assert!(source(&document) == source(&read));
+    assert!(document.to_image() == read.to_image());
+    assert!(source(&Document::from_image(&read.to_image()).unwrap()) == source(&read));
 }
 
 /// Those of the root stand before and behind the nodes. One that both have counts once.
@@ -1282,6 +1329,15 @@ fn an_image_cannot_get_past_a_limit() {
             replace(&image, &vec![open; count - 1], &vec![open; count]),
         );
 
+        let count = TYPES - below;
+        for name in ["type", "@type"] {
+            let node = format!(r#"{{"{name}":{}}}"#, array("null", count - 1));
+            let image = graph(&[node]).to_image();
+            // An array and its items, which are null.
+            let cells = |count: usize| [number(count << 3 | 4), vec![5; count]].concat();
+            check(is_past, replace(&image, &cells(count), &cells(count + 1)));
+        }
+
         let count = PROPERTIES - below;
         let nulls = object_of("k", count).replace(":1", ":null");
         let image = graph(&[nulls.as_str(), r#"{"new":null}"#]).to_image();
@@ -1318,10 +1374,10 @@ fn a_document_at_all_limits_works() {
         .filter(|(limit, ..)| ![Limit::Properties, Limit::NameBytes, Limit::Names].contains(limit))
         .map(|(.., node)| node)
         .collect();
-    // With `spdxId`, `@id`, `to`, the long one and those of the root, as many names as there can be.
+    // With `spdxId`, `@id`, `type`, `@type`, `to`, the long one and those of the root, as many names as there can be.
     let long = "n".repeat(NAME_BYTES);
     nodes.push(format!(r#"{{"spdxId":"urn:a","to":["urn:a"],"{long}":1}}"#));
-    nodes.push(names(NAMES - 4 - PROPERTIES));
+    nodes.push(names(NAMES - 6 - PROPERTIES));
     let root = object_of("k", PROPERTIES - 1).replace('}', "");
     let known = nodes.len();
     let mut json = format!(r#"{root},"@graph":[{}"#, nodes.join(","));

@@ -66,6 +66,8 @@ pub enum Limit {
     NumberChars,
     /// [`limits::PROPERTIES`](crate::limits::PROPERTIES)
     Properties,
+    /// [`limits::TYPES`](crate::limits::TYPES)
+    Types,
     /// [`limits::NAMES`](crate::limits::NAMES)
     Names,
     /// [`limits::NODES`](crate::limits::NODES)
@@ -97,6 +99,7 @@ impl fmt::Display for Limit {
             Limit::NameBytes => (NAME_BYTES, "bytes in the name of a property"),
             Limit::NumberChars => (NUMBER_CHARS, "characters in a number"),
             Limit::Properties => (PROPERTIES, "properties in an object"),
+            Limit::Types => (TYPES, "types of an object"),
             Limit::Names => (NAMES, "different names of properties"),
             Limit::Nodes => (NODES, "nodes"),
             Limit::Strings => (STRINGS, "different strings"),
