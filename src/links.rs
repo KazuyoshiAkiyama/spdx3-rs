@@ -9,7 +9,7 @@ use crate::build::Role;
 use crate::column::Links;
 use crate::intern::Table;
 use crate::store::*;
-use crate::value::{Key, Node, Text, TextId};
+use crate::value::{Key, Node, Text};
 
 /// What a node refers to, or what refers to it.
 #[derive(Debug, Clone, Copy)]
@@ -334,35 +334,19 @@ impl Document {
 
     /// All nodes with an id. A correct document has at most one.
     pub fn all<'a>(&'a self, id: &str) -> impl Iterator<Item = Node<'a>> + use<'a> {
-        let id = self.find_id(id.as_bytes());
-        id.into_iter()
-            .flat_map(|id| self.owners(id))
-            .map(|node| Node::new(self, node))
+        self.nodes_of_id(self.find_id(id.as_bytes()))
     }
 
-    /// All nodes whose id is a string of the document, as [`Document::all`] gives them. The number leads to them without a search for the string.
-    ///
-    /// Unstable: it can change before version 1.0.
-    ///
-    /// ```
-    /// # let json = br#"{"@graph": [{"type": "Bom", "rootElement": ["urn:a"]}, {"type": "Person", "spdxId": "urn:a"}]}"#;
-    /// # let document = spdx3_rs::Document::from_slice(json)?;
-    /// use spdx3_rs::Value;
-    ///
-    /// let bom = document.nodes().next().unwrap().object();
-    /// let Some(Value::Array(roots)) = bom.get("rootElement") else { panic!() };
-    /// let root = roots.iter().next().unwrap().as_text().unwrap();
-    /// assert!(document.with_id(root.id()).next().unwrap().is("Person"));
-    /// # Ok::<(), spdx3_rs::ReadError>(())
-    /// ```
-    pub fn with_id(&self, id: TextId) -> impl Iterator<Item = Node<'_>> {
-        let id = self.text(id).and_then(|text| {
-            let word = text.id().into();
-            match kind(word) {
-                ID => Some(payload(word) as u32),
-                _ => self.find_id(self.parts(word).0.as_bytes()),
-            }
-        });
+    /// The nodes whose id is the string of a cell.
+    pub(crate) fn nodes_of_text(&self, word: u32) -> impl Iterator<Item = Node<'_>> {
+        let id = match kind(word) {
+            ID => Some(payload(word) as u32),
+            _ => self.find_id(self.parts(word).0.as_bytes()),
+        };
+        self.nodes_of_id(id)
+    }
+
+    fn nodes_of_id(&self, id: Option<u32>) -> impl Iterator<Item = Node<'_>> {
         id.into_iter()
             .flat_map(|id| self.owners(id))
             .map(|node| Node::new(self, node))

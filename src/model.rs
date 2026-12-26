@@ -345,6 +345,11 @@ pub fn check(document: &Document, nodes: &[Tree]) {
         for (key, value) in node.object().iter() {
             let found = node.object().get(key).unwrap();
             assert_eq!(found.to_string(), value.to_string());
+            if let Value::Text(text) = value {
+                let found: Vec<_> = text.nodes().map(|node| node.at()).collect();
+                let expected = owners.get(&text.to_string()).cloned();
+                assert_eq!(found, expected.unwrap_or_default());
+            }
         }
         let named = |link: &Link<'_>| match link.key {
             LinkKey::From => "<from>".into(),
@@ -418,9 +423,6 @@ pub fn check(document: &Document, nodes: &[Tree]) {
         let found: Vec<_> = document.all(id).map(|node| node.at()).collect();
         assert_eq!(&found, expected);
         assert_eq!(document.get(id).unwrap().at(), expected[0]);
-        let text = document.get(id).unwrap().id().unwrap();
-        let found: Vec<_> = document.with_id(text.id()).map(|node| node.at()).collect();
-        assert_eq!(&found, expected);
     }
     assert!(document.get("no such id").is_none());
     for class in ["Element", "software_File", "x_Unknown"] {

@@ -410,6 +410,27 @@ impl<'a> Text<'a> {
         self.id
     }
 
+    /// The nodes that have the string as their id, as [`Document::all`] gives them, but mostly without a search for the string.
+    ///
+    /// A text that [`Document::text`] gave for a number of another state can have an id without its nodes.
+    ///
+    /// Unstable: it can change before version 1.0.
+    ///
+    /// ```
+    /// # let json = br#"{"@graph": [{"type": "Bom", "rootElement": ["urn:a"]}, {"type": "Person", "spdxId": "urn:a"}]}"#;
+    /// # let document = spdx3_rs::Document::from_slice(json)?;
+    /// use spdx3_rs::Value;
+    ///
+    /// let bom = document.nodes().next().unwrap().object();
+    /// let Some(Value::Array(roots)) = bom.get("rootElement") else { panic!() };
+    /// let root = roots.iter().next().unwrap().as_text().unwrap();
+    /// assert!(root.nodes().next().unwrap().is("Person"));
+    /// # Ok::<(), spdx3_rs::ReadError>(())
+    /// ```
+    pub fn nodes(self) -> impl Iterator<Item = Node<'a>> {
+        self.document.nodes_of_text(self.id.0)
+    }
+
     /// The string in two parts, without a copy. Where it is split can change with each version.
     pub fn as_parts(self) -> (&'a str, &'a str) {
         self.document.parts(self.id.0)
