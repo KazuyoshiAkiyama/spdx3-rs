@@ -93,7 +93,7 @@ pub struct Index {
     owners: Owners,
     /// Id -> the nodes that refer to it, with a place in `Plans::link_keys`. Made when it is first asked for.
     referrers: OnceLock<Links>,
-    /// The first half of `referrers`, if `Document::prepare_referrers` made it.
+    /// The first half of `referrers`, from `Document::prepare_referrers` until the second half is made.
     counted: Mutex<Option<Entries>>,
 }
 
@@ -156,7 +156,6 @@ impl Plans {
         })
     }
 
-    /// Adds each reference of the document.
     fn add_references(&self, document: &Document, to: &mut Entries) {
         for (node, plan, row, rows) in self.nodes(document) {
             for &[column, link] in &plan.references {
@@ -291,7 +290,7 @@ impl Document {
         })
     }
 
-    /// Makes the first half of the index that the first call of [`Node::referrers`] makes, for a program that wants two short tasks instead of a long one.
+    /// Makes the first half of the index that [`Node::referrers`] needs. The next call of that function makes the second half, so a program can do the work in two shorter tasks. A change of the document discards both.
     ///
     /// ```
     /// # let json = br#"{"@graph": [{"type": "Bom", "rootElement": ["urn:a"]}, {"type": "Person", "spdxId": "urn:a"}]}"#;
