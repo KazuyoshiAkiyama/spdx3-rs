@@ -28,6 +28,14 @@ pub fn is_exact(text: &str) -> bool {
 
 /// Writes the number as `JSON.stringify(JSON.parse(text))` of JavaScript.
 pub fn write_javascript(out: &mut Vec<u8>, text: &str) {
+    // An f64 keeps 15 digits, so only zeros at the end go. JavaScript writes less than 0.000001 with an exponent.
+    if text.len() <= 15 && !text.contains(['e', 'E']) && !text.contains("0.000000") {
+        let short = match text.contains('.') {
+            true => text.trim_end_matches('0').trim_end_matches('.'),
+            false => text,
+        };
+        return out.extend_from_slice(if short == "-0" { "0" } else { short }.as_bytes());
+    }
     let value = to_f64(text);
     if value.is_infinite() {
         return out.extend_from_slice(b"null");

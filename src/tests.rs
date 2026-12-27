@@ -506,6 +506,40 @@ fn the_class_is_the_most_telling_type() {
             Some("build_Build"),
         ),
         (r#"["ai_New","Person"]"#, Some("Person")),
+        (r#"["Agent","Person"]"#, Some("Person")),
+        (r#"["x1","x_A"]"#, Some("x_A")),
+        (
+            r#"["dataset_DatasetPackage","ai_AIPackage"]"#,
+            Some("ai_AIPackage"),
+        ),
+        (
+            r#"["build_Build","dataset_DatasetPackage"]"#,
+            Some("dataset_DatasetPackage"),
+        ),
+        (
+            r#"["security_Vulnerability","build_Build"]"#,
+            Some("build_Build"),
+        ),
+        (
+            r#"["expandedlicensing_CustomLicense","security_Vulnerability"]"#,
+            Some("security_Vulnerability"),
+        ),
+        (
+            r#"["simplelicensing_SimpleLicensingText","expandedlicensing_CustomLicense"]"#,
+            Some("expandedlicensing_CustomLicense"),
+        ),
+        (
+            r#"["software_Snippet","simplelicensing_SimpleLicensingText"]"#,
+            Some("simplelicensing_SimpleLicensingText"),
+        ),
+        (
+            r#"["extension_Extension","software_Snippet"]"#,
+            Some("software_Snippet"),
+        ),
+        (
+            r#"["Bom","extension_Extension"]"#,
+            Some("extension_Extension"),
+        ),
         (r#"["x_New","core_New","ai_New"]"#, Some("ai_New")),
         (r#"["x_New","core_New"]"#, Some("core_New")),
         (r#"["x_b","x_New","x_B"]"#, Some("x_b")),

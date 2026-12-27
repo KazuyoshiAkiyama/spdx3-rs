@@ -264,7 +264,7 @@ impl<'a> Node<'a> {
 
     /// Its class, from `type`; `@type` is not read.
     ///
-    /// Of several types, it is a known one that has none of its subclasses beside it. If more than one is left, the profile decides, from `ai`, `dataset`, `build`, `security`, `expandedlicensing`, `simplelicensing`, `software` and `extension` to the core, and then the alphabet. The order in the document does not count.
+    /// Of several types, it is a known one if there is one, and has none of its subclasses beside it. If more than one is left, the profile decides, from `ai`, `dataset`, `build`, `security`, `expandedlicensing`, `simplelicensing`, `software` and `extension` to the core, and then the alphabet. This order is a choice of this library and not of SPDX. The order in the document does not count.
     pub fn class(self) -> Option<Text<'a>> {
         let text = |word| Text::new(self.document, word);
         let types: Vec<_> = self.document.types(self.top()).map(text).collect();

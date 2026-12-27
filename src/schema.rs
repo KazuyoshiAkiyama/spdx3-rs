@@ -39,7 +39,7 @@ pub(crate) fn is_known(class: &str) -> bool {
         .is_ok()
 }
 
-/// The class that sorts first tells the most about a node: a known one, then one of the profile that comes first here, then by the alphabet.
+/// The order of [`Node::class`](crate::Node::class). SPDX defines none, so this is the one of the spdx3tohtml page.
 pub(crate) fn precedence(class: &str) -> impl Ord + use<> {
     const PROFILES: [&str; 9] = [
         "ai",
@@ -63,7 +63,8 @@ pub(crate) fn precedence(class: &str) -> impl Ord + use<> {
         class.is_empty(),
         !is_known,
         place.unwrap_or(PROFILES.len()),
-        class.to_lowercase(),
+        // As localeCompare of JavaScript, which has `_` before the digits.
+        class.to_lowercase().replace('_', "!"),
         Reverse(class.to_string()),
     )
 }
