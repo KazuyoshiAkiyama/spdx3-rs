@@ -93,8 +93,8 @@ pub struct Index {
     owners: Owners,
     /// Id -> the nodes that refer to it, with a place in `Plans::link_keys`. Made when it is first asked for.
     referrers: OnceLock<Links>,
-    /// The first half of `referrers`, from `Document::prepare_referrers` until the second half is made.
-    counted: Mutex<Option<Entries>>,
+    /// `referrers` in the making, and the next node to read.
+    making: Mutex<Option<(Entries, u32)>>,
 }
 
 impl Plans {
@@ -156,21 +156,24 @@ impl Plans {
         })
     }
 
-    fn add_references(&self, document: &Document, to: &mut Entries) {
+    /// Adds the references of the nodes from `first` to before `end`.
+    fn add_references(&self, document: &Document, to: &mut Entries, first: u32, end: u32) {
         for (node, plan, row, rows) in self.nodes(document) {
+            if node < first {
+                continue;
+            }
+            if node >= end {
+                break;
+            }
             for &[column, link] in &plan.references {
                 to.add(document.id_at(column, row, rows), node, link);
             }
         }
     }
-
-    fn count_references(&self, document: &Document) -> Entries {
-        let code_bits = u32::BITS - (self.link_keys.len() as u32).leading_zeros();
-        Links::count(document.id_count(), code_bits, |to| {
-            self.add_references(document, to)
-        })
-    }
 }
+
+/// How many nodes `Document::prepare_referrers` reads at a time.
+const STEP: u32 = 1 << 19;
 
 impl Index {
     fn new(document: &Document) -> Index {
@@ -193,7 +196,7 @@ impl Index {
             plans,
             owners,
             referrers: OnceLock::new(),
-            counted: Mutex::default(),
+            making: Mutex::default(),
         }
     }
 }
@@ -290,21 +293,43 @@ impl Document {
         })
     }
 
-    /// Makes the first half of the index that [`Node::referrers`] needs. The next call of that function makes the second half, so a program can do the work in two shorter tasks. A change of the document discards both.
+    /// Does the next step of the index that [`Node::referrers`] needs, for a program that has other work on the same thread, such as a web page. True if the index is there. [`Node::referrers`] does the steps that are left, and a change of the document discards them all. A step has no fixed length: it grows with the ids of the document.
     ///
     /// ```
     /// # let json = br#"{"@graph": [{"type": "Bom", "rootElement": ["urn:a"]}, {"type": "Person", "spdxId": "urn:a"}]}"#;
     /// # let document = spdx3_rs::Document::from_slice(json)?;
-    /// document.prepare_referrers();
+    /// while !document.prepare_referrers() {}
     /// assert_eq!(document.get("urn:a").unwrap().referrers().count(), 1);
     /// # Ok::<(), spdx3_rs::ReadError>(())
     /// ```
-    pub fn prepare_referrers(&self) {
+    pub fn prepare_referrers(&self) -> bool {
+        self.make_referrers(STEP)
+    }
+
+    /// Reads up to `step` more nodes. All are read twice.
+    fn make_referrers(&self, step: u32) -> bool {
         let index = self.index();
-        if index.referrers.get().is_none() {
-            *index.counted.lock().expect("no holder panics") =
-                Some(index.plans.count_references(self));
+        let mut making = index.making.lock().expect("no holder panics");
+        if index.referrers.get().is_some() {
+            return true;
         }
+        let (entries, next) = making.get_or_insert_with(|| {
+            let links = index.plans.link_keys.len() as u32;
+            let code_bits = u32::BITS - links.leading_zeros();
+            (Entries::new(self.id_count(), code_bits), 0)
+        });
+        let end = next.saturating_add(step);
+        index.plans.add_references(self, entries, *next, end);
+        *next = end;
+        if end < self.node_count {
+            return false;
+        }
+        *next = 0;
+        let Some(links) = entries.end() else {
+            return false;
+        };
+        *making = None;
+        index.referrers.set(links).is_ok()
     }
 
     pub(crate) fn referrers_of(&self, node: u32) -> impl Iterator<Item = Link<'_>> {
@@ -316,11 +341,12 @@ impl Document {
             .map(|id| self.current(payload(self.word(id)) as u32))
             .filter(|&id| self.owners(id).next() == Some(node));
         id.into_iter().flat_map(move |id| {
-            let referrers = index.referrers.get_or_init(|| {
-                let counted = index.counted.lock().expect("no holder panics").take();
-                let counted = counted.unwrap_or_else(|| index.plans.count_references(self));
-                Links::write(counted, |to| index.plans.add_references(self, to))
-            });
+            let referrers = loop {
+                match index.referrers.get() {
+                    Some(referrers) => break referrers,
+                    None => self.make_referrers(u32::MAX),
+                };
+            };
             referrers.get(id).map(move |(from, link)| Link {
                 key: LinkKey::of(index.plans.link_keys[link as usize]),
                 from: Node::new(self, from),

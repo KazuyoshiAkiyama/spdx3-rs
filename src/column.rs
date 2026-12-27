@@ -184,11 +184,12 @@ pub struct Links {
 
 const NOTHING: u32 = u32::MAX;
 
-/// Counts the bytes for each id while `bytes` is None, and writes them after that.
+/// Counts the bytes for each id while `written` is None, and writes them after that.
 pub struct Entries {
     last: Vec<u32>,
     at: Vec<u32>,
-    bytes: Option<Vec<u8>>,
+    /// Where the bytes of each id start, and the bytes.
+    written: Option<(Column, Vec<u8>)>,
     code_bits: u32,
 }
 
@@ -201,7 +202,7 @@ impl Entries {
         };
         let mut value = distance << self.code_bits | u64::from(code);
         let at = &mut self.at[id as usize];
-        let Some(bytes) = &mut self.bytes else {
+        let Some((_, bytes)) = &mut self.written else {
             *at += (64 - (value | 1).leading_zeros()).div_ceil(7);
             return;
         };
@@ -213,40 +214,40 @@ impl Entries {
         bytes[*at as usize] = value as u8;
         *at += 1;
     }
-}
 
-impl Links {
-    /// The first of two steps, which counts. `each` adds the entries, and the nodes of an id in ascending order.
-    pub fn count(ids: usize, code_bits: u32, each: impl Fn(&mut Entries)) -> Entries {
-        let mut entries = Entries {
+    /// To count first. The nodes of an id come in ascending order.
+    pub fn new(ids: usize, code_bits: u32) -> Entries {
+        Entries {
             last: vec![NOTHING; ids],
             at: vec![0; ids],
-            bytes: None,
+            written: None,
             code_bits,
-        };
-        each(&mut entries);
-        entries
+        }
     }
 
-    /// The second step. `each` adds the same entries again.
-    pub fn write(mut entries: Entries, each: impl Fn(&mut Entries)) -> Links {
+    /// After all entries were added once, the same are added again. After the second time it gives the links.
+    pub fn end(&mut self) -> Option<Links> {
+        if let Some((starts, bytes)) = self.written.take() {
+            return Some(Links {
+                starts,
+                bytes,
+                code_bits: self.code_bits,
+            });
+        }
         let mut starts = Packer::new();
         let mut sum = 0;
-        for at in &mut entries.at {
+        for at in &mut self.at {
             starts.push(sum);
             sum += std::mem::replace(at, sum);
         }
         starts.push(sum);
-        entries.last.fill(NOTHING);
-        entries.bytes = Some(vec![0; sum as usize]);
-        each(&mut entries);
-        Links {
-            starts: starts.finish(),
-            bytes: entries.bytes.unwrap_or_default(),
-            code_bits: entries.code_bits,
-        }
+        self.last.fill(NOTHING);
+        self.written = Some((starts.finish(), vec![0; sum as usize]));
+        None
     }
+}
 
+impl Links {
     pub fn get(&self, id: u32) -> impl Iterator<Item = (u32, u32)> {
         let mut bytes = self.bytes[self.starts.range(id as usize)].iter();
         let mut last = None;
@@ -404,7 +405,11 @@ mod tests {
                     .iter()
                     .for_each(|&(id, node, code)| to.add(id, node, code));
             };
-            let links = Links::write(Links::count(301, code_bits, each), each);
+            let mut to = Entries::new(301, code_bits);
+            each(&mut to);
+            assert!(to.end().is_none());
+            each(&mut to);
+            let links = to.end().unwrap();
             for id in 0..301 {
                 let expected = entries.iter().filter(|entry| entry.0 == id);
                 let expected: Vec<_> = expected.map(|&(_, node, code)| (node, code)).collect();

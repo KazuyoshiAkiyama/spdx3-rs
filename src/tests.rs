@@ -1605,6 +1605,32 @@ fn a_document_at_all_limits_works() {
     assert_eq!(error.unwrap_err(), past(limit, offset + 3));
 }
 
+#[test]
+fn the_index_of_referrers_is_the_same_in_steps() {
+    const COUNT: usize = (1 << 19) + 2;
+    let nodes: Vec<_> = (0..COUNT)
+        .map(|n| format!(r#"{{"spdxId":"{n}","createdBy":"{}"}}"#, n / 2))
+        .collect();
+    let document = graph(&nodes);
+    let mut steps = 1;
+    while !document.prepare_referrers() {
+        steps += 1;
+    }
+    assert_eq!(steps, 4);
+    // Here `referrers` does the steps that are left.
+    let partly = graph(&nodes);
+    assert!(!partly.prepare_referrers());
+    assert_eq!(partly.get("1").unwrap().referrers().count(), 2);
+    for (n, node) in document.nodes().enumerate() {
+        let from: Vec<usize> = node
+            .referrers()
+            .map(|link| u32::from(link.from.at()) as usize)
+            .collect();
+        let named: Vec<usize> = (n * 2..COUNT.min(n * 2 + 2)).collect();
+        assert_eq!(from, named);
+    }
+}
+
 // Time in proportion to the size: with a square of it, each of these would take minutes.
 
 #[test]
