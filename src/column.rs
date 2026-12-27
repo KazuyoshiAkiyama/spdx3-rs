@@ -248,8 +248,10 @@ impl Entries {
 }
 
 impl Links {
-    pub fn get(&self, id: u32) -> impl Iterator<Item = (u32, u32)> {
-        let mut bytes = self.bytes[self.starts.range(id as usize)].iter();
+    /// Nothing for no id.
+    pub fn get(&self, id: Option<u32>) -> impl Iterator<Item = (u32, u32)> {
+        let bytes = id.map_or(0..0, |id| self.starts.range(id as usize));
+        let mut bytes = self.bytes[bytes].iter();
         let mut last = None;
         std::iter::from_fn(move || {
             let (mut value, mut shift) = (0, 0);
@@ -263,7 +265,7 @@ impl Links {
             }
             let distance = value >> self.code_bits;
             let node = match last {
-                None => (i64::from(id) + unfold(distance)) as u32,
+                None => (i64::from(id?) + unfold(distance)) as u32,
                 Some(last) => last + distance as u32,
             };
             last = Some(node);
@@ -413,7 +415,7 @@ mod tests {
             for id in 0..301 {
                 let expected = entries.iter().filter(|entry| entry.0 == id);
                 let expected: Vec<_> = expected.map(|&(_, node, code)| (node, code)).collect();
-                assert_eq!(links.get(id).collect::<Vec<_>>(), expected);
+                assert_eq!(links.get(Some(id)).collect::<Vec<_>>(), expected);
             }
         }
     }

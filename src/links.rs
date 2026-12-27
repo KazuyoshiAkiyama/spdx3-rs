@@ -106,14 +106,19 @@ impl Plans {
         let mut plan = |top: Spot, column: &dyn Fn(Spot) -> u32| {
             let mut references = Vec::new();
             let is_relationship = document.is_relationship(top);
-            document.each_reference(document.children(top), is_relationship, 0, &mut |link, id| {
-                let place = &mut place_of[link as usize];
-                if *place == NONE {
-                    *place = link_keys.len() as u32;
-                    link_keys.push(link);
-                }
-                references.push([column(id), *place]);
-            });
+            document.each_reference(
+                document.children(top),
+                is_relationship,
+                0,
+                &mut |link, id| {
+                    let place = &mut place_of[link as usize];
+                    if *place == NONE {
+                        *place = link_keys.len() as u32;
+                        link_keys.push(link);
+                    }
+                    references.push([column(id), *place]);
+                },
+            );
             Plan {
                 own: document.id_of(top).map(column),
                 references,
@@ -345,22 +350,20 @@ impl Document {
             .id_of(to.top())
             .map(|id| self.current(payload(self.word(id)) as u32))
             .filter(|&id| self.owners(id).next() == Some(node));
-        id.into_iter().flat_map(move |id| {
-            let referrers = loop {
-                match index.referrers.get() {
-                    Some(referrers) => break referrers,
-                    None => self.make_referrers(u32::MAX),
-                };
+        let referrers = loop {
+            match index.referrers.get() {
+                Some(referrers) => break referrers,
+                None => self.make_referrers(u32::MAX),
             };
-            referrers.get(id).map(move |(from, link)| {
-                let code = index.plans.link_keys[link as usize];
-                Link {
-                    key: LinkKey::of(code),
-                    from: Node::new(self, from),
-                    to: Target::Node(to),
-                    is_inside: code % 2 == 1,
-                }
-            })
+        };
+        referrers.get(id).map(move |(from, link)| {
+            let code = index.plans.link_keys[link as usize];
+            Link {
+                key: LinkKey::of(code),
+                from: Node::new(self, from),
+                to: Target::Node(to),
+                is_inside: code % 2 == 1,
+            }
         })
     }
 
