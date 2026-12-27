@@ -348,6 +348,14 @@ impl Document {
         }
     }
 
+    /// The nodes that can have one of the ids in a value. Any edited node can.
+    pub(crate) fn nodes_with_ids(&self, mut ids: Bits) -> Vec<u32> {
+        self.move_hits(&mut ids);
+        let mut nodes = self.nodes_with(&Bits::new(self.base.texts.count), &ids);
+        self.set_edited(&mut nodes, |_| true);
+        nodes.list()
+    }
+
     /// The nodes with a value in `texts` or `ids`. Edited and removed nodes can be wrong until `set_edited`.
     fn nodes_with(&self, texts: &Bits, ids: &Bits) -> Bits {
         let base = &self.base;

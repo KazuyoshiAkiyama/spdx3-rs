@@ -419,6 +419,18 @@ pub fn check(document: &Document, nodes: &[Tree]) {
         found.sort_by_key(|(_, from)| *from);
         assert_eq!(found, expected);
     }
+    for step in [1, 3] {
+        let asked: Vec<_> = numbers.iter().copied().step_by(step).collect();
+        let named = |link: Link<'_>| (link.from.at(), link.key, target(link.to));
+        let found: Vec<_> = document
+            .links_to(asked.iter().copied())
+            .map(named)
+            .collect();
+        let all = document.nodes().flat_map(|node| node.links()).map(named);
+        let is_asked = |to: usize| asked.contains(&NodeId::from(to as u32));
+        let expected = all.filter(|(.., to)| to.as_ref().is_ok_and(|&to| is_asked(to)));
+        assert_eq!(found, expected.collect::<Vec<_>>());
+    }
     for (id, expected) in &owners {
         let found: Vec<_> = document.all(id).map(|node| node.at()).collect();
         assert_eq!(&found, expected);

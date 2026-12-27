@@ -6,10 +6,10 @@
 use std::sync::OnceLock;
 
 use crate::build::Role;
-use crate::column::Links;
+use crate::column::{Bits, Links};
 use crate::intern::Table;
 use crate::store::*;
-use crate::value::{Key, Node, Text};
+use crate::value::{Key, Node, NodeId, Text};
 
 /// What a node refers to, or what refers to it.
 #[derive(Debug, Clone, Copy)]
@@ -299,6 +299,39 @@ impl Document {
                 to: Target::Node(to),
             })
         })
+    }
+
+    /// The references to any of the nodes, in the order of the nodes that have them. With a repeated id, the first node gets them all.
+    ///
+    /// It gives the same as [`Node::referrers`] of each node together. For many nodes at once it is faster, because it reads the document once and makes no index of the referrers.
+    ///
+    /// ```
+    /// # let json = br#"{"@graph": [{"type": "Bom", "rootElement": ["urn:a", "urn:b"]}, {"type": "Person", "spdxId": "urn:a"}]}"#;
+    /// # let document = spdx3_rs::Document::from_slice(json)?;
+    /// let people = document.of_class("Person").map(|node| node.at());
+    /// assert_eq!(document.links_to(people).count(), 1);
+    /// # Ok::<(), spdx3_rs::ReadError>(())
+    /// ```
+    pub fn links_to(
+        &self,
+        nodes: impl IntoIterator<Item = NodeId>,
+    ) -> impl Iterator<Item = Link<'_>> {
+        let (mut asked, mut ids) = (
+            Bits::new(self.node_count as usize),
+            Bits::new(self.id_count()),
+        );
+        for node in nodes {
+            let id = self.top(node.0).and_then(|top| self.id_of(top));
+            if let Some(id) = id {
+                asked.set(node.0 as usize);
+                ids.set(self.current(payload(self.word(id)) as u32) as usize);
+            }
+        }
+        let holders = self.nodes_with_ids(ids).into_iter();
+        let links = holders.flat_map(|node| self.links_of(node, None));
+        links.filter(
+            move |link| matches!(link.to, Target::Node(node) if asked.has(node.at().0 as usize)),
+        )
     }
 
     fn target(&self, id: u32) -> Target<'_> {
