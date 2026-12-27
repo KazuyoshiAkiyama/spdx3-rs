@@ -216,8 +216,8 @@ impl Entries {
 }
 
 impl Links {
-    /// `each` adds the same entries both times, and the nodes of an id in ascending order.
-    pub fn new(ids: usize, code_bits: u32, each: impl Fn(&mut Entries)) -> Links {
+    /// The first of two steps, which counts. `each` adds the entries, and the nodes of an id in ascending order.
+    pub fn count(ids: usize, code_bits: u32, each: impl Fn(&mut Entries)) -> Entries {
         let mut entries = Entries {
             last: vec![NOTHING; ids],
             at: vec![0; ids],
@@ -225,6 +225,11 @@ impl Links {
             code_bits,
         };
         each(&mut entries);
+        entries
+    }
+
+    /// The second step. `each` adds the same entries again.
+    pub fn write(mut entries: Entries, each: impl Fn(&mut Entries)) -> Links {
         let mut starts = Packer::new();
         let mut sum = 0;
         for at in &mut entries.at {
@@ -238,7 +243,7 @@ impl Links {
         Links {
             starts: starts.finish(),
             bytes: entries.bytes.unwrap_or_default(),
-            code_bits,
+            code_bits: entries.code_bits,
         }
     }
 
@@ -394,11 +399,12 @@ mod tests {
                 })
                 .collect();
             entries.sort_by_key(|&(_, node, _)| node);
-            let links = Links::new(301, code_bits, |to| {
+            let each = |to: &mut Entries| {
                 entries
                     .iter()
                     .for_each(|&(id, node, code)| to.add(id, node, code));
-            });
+            };
+            let links = Links::write(Links::count(301, code_bits, each), each);
             for id in 0..301 {
                 let expected = entries.iter().filter(|entry| entry.0 == id);
                 let expected: Vec<_> = expected.map(|&(_, node, code)| (node, code)).collect();

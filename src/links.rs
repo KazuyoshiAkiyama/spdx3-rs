@@ -3,10 +3,10 @@
 
 //! The links between nodes, and the way from an id to its nodes.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use crate::build::Role;
-use crate::column::{Bits, Links};
+use crate::column::{Bits, Entries, Links};
 use crate::intern::Table;
 use crate::store::*;
 use crate::value::{Key, Node, NodeId, Text};
@@ -93,6 +93,8 @@ pub struct Index {
     owners: Owners,
     /// Id -> the nodes that refer to it, with a place in `Plans::link_keys`. Made when it is first asked for.
     referrers: OnceLock<Links>,
+    /// The first half of `referrers`, if `Document::prepare_referrers` made it.
+    counted: Mutex<Option<Entries>>,
 }
 
 impl Plans {
@@ -154,14 +156,19 @@ impl Plans {
         })
     }
 
-    fn referrers(&self, document: &Document) -> Links {
-        let code_bits = u32::BITS - (self.link_keys.len() as u32).leading_zeros();
-        Links::new(document.id_count(), code_bits, |to| {
-            for (node, plan, row, rows) in self.nodes(document) {
-                for &[column, link] in &plan.references {
-                    to.add(document.id_at(column, row, rows), node, link);
-                }
+    /// Adds each reference of the document.
+    fn add_references(&self, document: &Document, to: &mut Entries) {
+        for (node, plan, row, rows) in self.nodes(document) {
+            for &[column, link] in &plan.references {
+                to.add(document.id_at(column, row, rows), node, link);
             }
+        }
+    }
+
+    fn count_references(&self, document: &Document) -> Entries {
+        let code_bits = u32::BITS - (self.link_keys.len() as u32).leading_zeros();
+        Links::count(document.id_count(), code_bits, |to| {
+            self.add_references(document, to)
         })
     }
 }
@@ -187,6 +194,7 @@ impl Index {
             plans,
             owners,
             referrers: OnceLock::new(),
+            counted: Mutex::default(),
         }
     }
 }
@@ -283,6 +291,23 @@ impl Document {
         })
     }
 
+    /// Makes the first half of the index that the first call of [`Node::referrers`] makes, for a program that wants two short tasks instead of a long one.
+    ///
+    /// ```
+    /// # let json = br#"{"@graph": [{"type": "Bom", "rootElement": ["urn:a"]}, {"type": "Person", "spdxId": "urn:a"}]}"#;
+    /// # let document = spdx3_rs::Document::from_slice(json)?;
+    /// document.prepare_referrers();
+    /// assert_eq!(document.get("urn:a").unwrap().referrers().count(), 1);
+    /// # Ok::<(), spdx3_rs::ReadError>(())
+    /// ```
+    pub fn prepare_referrers(&self) {
+        let index = self.index();
+        if index.referrers.get().is_none() {
+            *index.counted.lock().expect("no holder panics") =
+                Some(index.plans.count_references(self));
+        }
+    }
+
     pub(crate) fn referrers_of(&self, node: u32) -> impl Iterator<Item = Link<'_>> {
         let index = self.index();
         let to = Node::new(self, node);
@@ -292,7 +317,11 @@ impl Document {
             .map(|id| self.current(payload(self.word(id)) as u32))
             .filter(|&id| self.owners(id).next() == Some(node));
         id.into_iter().flat_map(move |id| {
-            let referrers = index.referrers.get_or_init(|| index.plans.referrers(self));
+            let referrers = index.referrers.get_or_init(|| {
+                let counted = index.counted.lock().expect("no holder panics").take();
+                let counted = counted.unwrap_or_else(|| index.plans.count_references(self));
+                Links::write(counted, |to| index.plans.add_references(self, to))
+            });
             referrers.get(id).map(move |(from, link)| Link {
                 key: LinkKey::of(index.plans.link_keys[link as usize]),
                 from: Node::new(self, from),
