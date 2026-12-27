@@ -233,7 +233,7 @@ impl Document {
 
     /// Finds the same as [`Document::find`], but only among the given nodes.
     ///
-    /// It reads only the values of these nodes if they have less than about a 32nd of all values of the document, and else as much as `find`.
+    /// It reads only the values of these nodes if that is less work than the scan of `find`: if they are few, or if most hold the text in their first value.
     /// A node that is given twice is found once, and one that the document does not have is ignored.
     ///
     /// ```
@@ -255,12 +255,23 @@ impl Document {
         let known = nodes.into_iter().filter(|node| node.0 < self.node_count);
         known.for_each(|node| asked.set(node.0 as usize));
         let mut nodes = asked.list();
+        let top = |&node: &u32| self.top(node);
+        let width = |top: Spot| after(&self.pattern, top.slot as usize) - top.slot as usize;
+        let cells: usize = nodes.iter().filter_map(top).map(width).sum();
+        // A node is read only up to its first hit, so nodes whose first value is a hit cost nothing. Some nodes tell how many are not.
+        let some: Vec<Spot> = nodes
+            .iter()
+            .step_by(nodes.len() / 64 + 1)
+            .filter_map(top)
+            .collect();
+        let is_first = |&top: &Spot| {
+            self.children(top)
+                .next()
+                .is_some_and(|(_, value)| strings.has(self, self.word(value)))
+        };
+        let late = some.len() - some.iter().filter(|top| is_first(top)).count();
         // Measured: a scan reads 16 to 32 values in the time that one takes here.
-        let tops = nodes.iter().filter_map(|&node| self.top(node));
-        let cells: usize = tops
-            .map(|top| after(&self.pattern, top.slot as usize) - top.slot as usize)
-            .sum();
-        if !is_empty && cells > self.base.values.about() / 32 {
+        if !is_empty && cells / some.len().max(1) * late > self.base.values.about() / 32 {
             let mut hits = self.find(text);
             hits.nodes.retain(|&node| asked.has(node as usize));
             return hits;
