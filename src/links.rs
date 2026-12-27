@@ -303,7 +303,7 @@ impl Document {
 
     /// The references to any of the nodes, in the order of the nodes that have them. With a repeated id, the first node gets them all.
     ///
-    /// It gives the same as [`Node::referrers`] of each node together. For many nodes at once it is faster, because it reads the document once and makes no index of the referrers.
+    /// It gives the same as [`Node::referrers`] of each node together. For many nodes at once it is faster, because it makes no index of the referrers. It searches the ids of the document at the call, and ignores a node that the document does not have.
     ///
     /// ```
     /// # let json = br#"{"@graph": [{"type": "Bom", "rootElement": ["urn:a", "urn:b"]}, {"type": "Person", "spdxId": "urn:a"}]}"#;

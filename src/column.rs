@@ -301,25 +301,13 @@ impl Bits {
             .is_some_and(|word| word >> (at % 32) & 1 != 0)
     }
 
-    /// Which words of 32 places have one that is set.
-    pub fn summary(&self) -> Bits {
-        let mut summary = Bits::new(self.0.len());
-        for (at, _) in self.0.iter().enumerate().filter(|&(_, &word)| word != 0) {
-            summary.set(at);
-        }
-        summary
-    }
-
-    /// For a summary. False only if no place from `low` to `high` is set.
-    #[inline(always)]
-    pub fn may_have(&self, low: usize, high: usize) -> bool {
-        let (first, last) = (low / 32, high / 32);
-        if first / 32 == last / 32 {
-            let word = self.0.get(first / 32).copied().unwrap_or(0);
-            return word >> (first % 32) & (u32::MAX >> (31 - (last - first))) != 0;
-        }
-        let end = self.0.len().min(last / 32 + 1);
-        self.0[first / 32..end].iter().any(|&word| word != 0)
+    pub fn summary(&self) -> Summary {
+        let mut count = 0;
+        let counts = self.0.iter().map(|&word| {
+            count += u32::from(word != 0);
+            count
+        });
+        Summary([0].into_iter().chain(counts).collect())
     }
 
     pub fn list(&self) -> Vec<u32> {
@@ -332,6 +320,18 @@ impl Bits {
             }
         }
         found
+    }
+}
+
+/// How many of the first words of `Bits` have a bit that is set.
+pub struct Summary(Vec<u32>);
+
+impl Summary {
+    /// Whether one of the words with the places `low..=high` has a bit that is set. It takes the same time for each range.
+    #[inline(always)]
+    pub fn may_have(&self, low: usize, high: usize) -> bool {
+        let count = |words: usize| self.0[words.min(self.0.len() - 1)];
+        count(high / 32 + 1) > count(low / 32)
     }
 }
 
@@ -417,11 +417,10 @@ mod tests {
             let low = random.below(5_000);
             let high = low + random.below(6_000 - low);
             let any = set.iter().any(|at| (low..=high).contains(at));
-            assert!(!any || bits.summary().may_have(low, high));
-            let near = set
-                .iter()
-                .any(|at| (low / 1024 * 1024..=high / 32 * 32 + 1023).contains(at));
-            assert!(near || !bits.summary().may_have(low, high));
+            let words = low / 32..=high / 32;
+            let near = set.iter().any(|at| words.contains(&(at / 32)));
+            assert_eq!(bits.summary().may_have(low, high), near);
+            assert!(near || !any);
             set.sort_unstable();
             set.dedup();
             let list: Vec<_> = bits.list().iter().map(|&at| at as usize).collect();

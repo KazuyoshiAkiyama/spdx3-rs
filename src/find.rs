@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::block::find_text;
 use crate::change::Revision;
-use crate::column::Bits;
+use crate::column::{Bits, Summary};
 use crate::store::*;
 use crate::value::{Node, NodeId, TextId};
 
@@ -386,7 +386,7 @@ impl Document {
         from: usize,
         members: Range<usize>,
         hits: &Bits,
-        summary: &Bits,
+        summary: &Summary,
         found: &mut Bits,
     ) {
         let base = &self.base;
