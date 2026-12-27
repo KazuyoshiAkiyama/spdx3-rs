@@ -21,7 +21,7 @@ pub struct Link<'a> {
     pub from: Node<'a>,
     /// What the reference names.
     pub to: Target<'a>,
-    /// Whether the reference is not itself the value of the property of the node, or an item of the list that is the value. It stands in an object then, whose id it is or whose property `key` can be, or in a list inside of the list.
+    /// False if the reference is the value of a property of the node, or an item of the list that is the value. True if it is deeper: in an object, also as the id of that object, or in a list inside of a list. So `"to": "urn:a"` gives false and `"to": {"@id": "urn:a"}` gives true, although both name the same node.
     pub is_inside: bool,
 }
 

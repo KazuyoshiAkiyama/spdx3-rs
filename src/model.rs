@@ -266,24 +266,35 @@ fn types(tree: &Tree) -> Vec<String> {
     types.iter().filter_map(text).collect()
 }
 
-/// The references below a value: the name of the key and the id.
-fn references(value: &Tree, key: Option<&str>, found: &mut Vec<(String, String)>) {
+/// The references below a value: the name of the key, the id, and how many objects and lists they stand in, where the list that is the value of the property does not count.
+fn references(value: &Tree, key: Option<&str>, depth: usize, found: &mut Vec<Reference>) {
     match value {
-        Tree::Text(_) => found.extend(key.map(|key| (key.into(), text(value).unwrap()))),
-        Tree::Array(items) => items.iter().for_each(|item| references(item, key, found)),
+        Tree::Text(id) => found.extend(key.map(|key| (key.into(), id.clone(), depth > 0))),
+        Tree::Array(items) => items.iter().for_each(|item| {
+            let is_list = matches!(item, Tree::Array(_));
+            references(item, key, depth + usize::from(is_list), found)
+        }),
         Tree::Object(members) => {
-            found.extend(key.and_then(|key| Some((key.into(), id_of(value)?))));
+            found.extend(key.and_then(|key| Some((key.into(), id_of(value)?, true))));
             for (name, value) in members {
                 let name = Some(name.as_str());
-                references(value, name.filter(|name| is_reference(name)), found);
+                references(
+                    value,
+                    name.filter(|name| is_reference(name)),
+                    depth + 1,
+                    found,
+                );
             }
         }
         _ => {}
     }
 }
 
+/// The name of the key, the id, and `Link::is_inside`.
+type Reference = (String, String, bool);
+
 /// The links of a node, with `<from>` and `<to>` for the ends of a relationship.
-fn links(node: &Tree) -> Vec<(String, String)> {
+fn links(node: &Tree) -> Vec<Reference> {
     let is_relationship = types(node)
         .iter()
         .any(|name| name.ends_with("Relationship"));
@@ -298,7 +309,7 @@ fn links(node: &Tree) -> Vec<(String, String)> {
             "from" | "to" if is_relationship => Some(&*end),
             _ => Some(name).filter(|name| is_reference(name)),
         };
-        references(value, key, &mut found);
+        references(value, key, 0, &mut found);
     }
     found
 }
@@ -358,20 +369,20 @@ pub fn check(document: &Document, nodes: &[Tree]) {
         };
         let found: Vec<_> = node
             .links()
-            .map(|link| (named(&link), target(link.to)))
+            .map(|link| (named(&link), target(link.to), link.is_inside))
             .collect();
         let expected: Vec<_> = links(tree)
             .into_iter()
-            .map(|(key, id)| {
+            .map(|(key, id, is_inside)| {
                 let to = first.get(&id).map(|&at| u32::from(at) as usize);
-                (key, to.ok_or(id))
+                (key, to.ok_or(id), is_inside)
             })
             .collect();
         assert_eq!(found, expected);
         if let Some(relationship) = node.relationship() {
             let ends = |name: &str| -> Vec<_> {
-                let ends = expected.iter().filter(|(key, _)| key == name);
-                ends.map(|(_, to)| to.clone()).collect()
+                let ends = expected.iter().filter(|(key, ..)| key == name);
+                ends.map(|(_, to, _)| to.clone()).collect()
             };
             assert_eq!(
                 relationship.from().map(target).collect::<Vec<_>>(),
@@ -382,9 +393,9 @@ pub fn check(document: &Document, nodes: &[Tree]) {
                 ends("<to>")
             );
         }
-        for (key, to) in expected {
+        for (key, to, is_inside) in expected {
             if let Ok(to) = to {
-                referrers.entry(to).or_default().push((key, at));
+                referrers.entry(to).or_default().push((key, at, is_inside));
             }
         }
         for class in [
@@ -413,10 +424,10 @@ pub fn check(document: &Document, nodes: &[Tree]) {
                     LinkKey::To => "<to>",
                     LinkKey::Property(key) => document.key_name(key).unwrap(),
                 };
-                (key.to_string(), link.from.at())
+                (key.to_string(), link.from.at(), link.is_inside)
             })
             .collect();
-        found.sort_by_key(|(_, from)| *from);
+        found.sort_by_key(|(_, from, _)| *from);
         assert_eq!(found, expected);
     }
     for step in [1, 3] {
