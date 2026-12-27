@@ -114,6 +114,11 @@ impl Column {
         self.get(at) as usize..self.get(at + 1) as usize
     }
 
+    /// How many numbers it has, at most 127 too many.
+    pub fn about(&self) -> usize {
+        self.blocks.len() * BLOCK
+    }
+
     /// `places` in parts that lie in one block, each with bounds of its numbers.
     pub fn parts(&self, places: Range<usize>) -> impl Iterator<Item = (Range<usize>, u32, u32)> {
         (places.start / BLOCK..places.end.div_ceil(BLOCK)).map(move |block| {

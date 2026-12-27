@@ -474,7 +474,7 @@ pub fn check(document: &Document, nodes: &[Tree]) {
             .filter(|(values, _)| is_hit(values));
         let expected: Vec<_> = expected.map(|(_, &at)| at).collect();
         assert_eq!(found, expected, "{needle:?} in {document:?}: {nodes:?}");
-        // Every other node, twice, from the last to the first, and some that are removed or unknown.
+        // In the wrong order, twice, and also nodes that are removed or unknown.
         let end = numbers.last().map_or(0, |&at| u32::from(at)) + 3;
         let some = (0..end).rev().filter(|at| at % 2 == 0).map(NodeId::from);
         let hits_in = document.find_in(needle, some.clone().chain(some));

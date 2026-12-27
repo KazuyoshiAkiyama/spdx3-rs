@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Kazuyoshi Akiyama
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The search for a text in all values.
+//! The search for a text in the values of nodes.
 
 use std::fmt;
 use std::ops::Range;
@@ -35,13 +35,12 @@ pub struct Hits {
     nodes: Vec<u32>,
 }
 
-/// Which strings hold the text.
 enum Matches {
     Found {
         texts: Bits,
         ids: Bits,
     },
-    /// Each is tested when it is asked for. The text is in lower case.
+    /// The text in lower case. Each string is tested when it is asked for.
     Tested(String),
 }
 
@@ -58,7 +57,7 @@ impl fmt::Display for WrongRevision {
 impl std::error::Error for WrongRevision {}
 
 impl Hits {
-    /// The nodes with a value that holds the text, in the order of `@graph`.
+    /// The nodes that were found, in the order of `@graph`.
     ///
     /// The iterator borrows the hits too, so keep them in a variable of their own.
     pub fn nodes<'a>(
@@ -70,7 +69,7 @@ impl Hits {
         Ok(nodes.filter_map(|&node| document.node(NodeId::from(node))))
     }
 
-    /// Whether a string holds the text.
+    /// Whether a string of the document holds the text, also if it is in no found node. False if no string has the number.
     ///
     /// Unstable: it can change before version 1.0.
     pub fn contains(&self, document: &Document, text: TextId) -> Result<bool, WrongRevision> {
@@ -186,7 +185,7 @@ fn scan(strings: &Strings, needle: &str, mut hit: impl FnMut(usize)) {
 impl Document {
     /// Finds the strings, numbers, `true` and `false` that hold a text, in any case, and the nodes with such a value.
     ///
-    /// Names of properties are not searched, and an empty text is in every value.
+    /// Names of properties are not searched. An empty text is in every value, and finds every node.
     ///
     /// The text and the values are compared in lower case, as `value.toLowerCase().includes(text.toLowerCase())` of JavaScript does.
     /// So a `Σ` that ends a word becomes `ς`: `ΟΣ` is found in `ΟΔΟΣ`, but not in `ΟΣΑ`. Only characters that one of both does not know yet can differ.
@@ -232,11 +231,10 @@ impl Document {
         }
     }
 
-    /// Finds the same as [`Document::find`], but only among the given nodes, and reads only their values.
+    /// Finds the same as [`Document::find`], but only among the given nodes.
     ///
-    /// The time grows with the number of values of these nodes, so for most nodes of a large document `find` is faster.
-    /// The order of the nodes does not matter. One that is given twice is found once, and one that the document does not have is not found.
-    /// [`Hits::contains`] answers for all strings of the document, and reads the string each time.
+    /// It reads only the values of these nodes if they have less than about a 32nd of all values of the document, and else as much as `find`.
+    /// A node that is given twice is found once, and one that the document does not have is ignored.
     ///
     /// ```
     /// # use spdx3_rs::Document;
@@ -252,18 +250,29 @@ impl Document {
         // An empty text is also in a node without values.
         let is_empty = needle.is_empty();
         let strings = Matches::Tested(needle);
-        let mut found = Bits::new(self.node_count as usize);
-        for NodeId(node) in nodes {
-            if let Some(top) = self.top(node)
-                && (is_empty || self.holds(top, &strings))
-            {
-                found.set(node as usize);
-            }
+        // Each once, because the search in one can take long.
+        let mut asked = Bits::new(self.node_count as usize);
+        let known = nodes.into_iter().filter(|node| node.0 < self.node_count);
+        known.for_each(|node| asked.set(node.0 as usize));
+        let mut nodes = asked.list();
+        // Measured: a scan reads 16 to 32 values in the time that one takes here.
+        let tops = nodes.iter().filter_map(|&node| self.top(node));
+        let cells: usize = tops
+            .map(|top| after(&self.pattern, top.slot as usize) - top.slot as usize)
+            .sum();
+        if !is_empty && cells > self.base.values.about() / 32 {
+            let mut hits = self.find(text);
+            hits.nodes.retain(|&node| asked.has(node as usize));
+            return hits;
         }
+        nodes.retain(|&node| {
+            self.top(node)
+                .is_some_and(|top| is_empty || self.holds(top, &strings))
+        });
         Hits {
             revision: self.revision(),
             strings,
-            nodes: found.list(),
+            nodes,
         }
     }
 
@@ -328,7 +337,7 @@ impl Document {
         }
     }
 
-    /// The nodes with such a value, where an edited node can be wrong.
+    /// The nodes with a value in `texts` or `ids`. Edited and removed nodes can be wrong until `set_edited`.
     fn nodes_with(&self, texts: &Bits, ids: &Bits) -> Bits {
         let base = &self.base;
         let mut found = Bits::new(self.node_count as usize);
@@ -372,6 +381,38 @@ impl Document {
                     found.set(base.places.members.get(member) as usize);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Document, NodeId};
+
+    /// The people stay the same, and the tools move the limit between the two ways of [`Document::find_in`].
+    #[test]
+    fn finds_the_same_among_few_and_among_most_values() {
+        for tools in [0, 10, 100, 200, 300, 1_000, 5_000] {
+            let mut nodes: Vec<String> = (0..10)
+                .map(|at| format!(r#"{{"type": "Person", "spdxId": "https://a/{at}#Ann", "name": "Straße {at}", "x_in": {{"x_deep": [{at}.5]}}}}"#))
+                .collect();
+            nodes.extend(
+                (0..tools).map(|at| format!(r#"{{"type": "Tool", "name": "ann {at}.5"}}"#)),
+            );
+            let json = format!(r#"{{"@graph": [{}]}}"#, nodes.join(","));
+            let document = Document::from_slice(json.as_bytes()).unwrap();
+            let found = |text| -> Vec<u32> {
+                let hits = document.find_in(text, (0..10).map(NodeId::from));
+                let nodes = hits.nodes(&document).unwrap();
+                nodes.map(|node| node.at().into()).collect()
+            };
+            let all: Vec<u32> = (0..10).collect();
+            assert_eq!(found(""), all, "{tools} tools");
+            assert_eq!(found("STRASSE"), [], "{tools} tools");
+            assert_eq!(found("straße"), all, "{tools} tools");
+            assert_eq!(found("/3#ann"), [3], "{tools} tools");
+            assert_eq!(found("7.5"), [7], "{tools} tools");
+            assert_eq!(found("ann 7.5"), [], "{tools} tools");
         }
     }
 }
