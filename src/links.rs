@@ -21,7 +21,7 @@ pub struct Link<'a> {
     pub from: Node<'a>,
     /// What the reference names.
     pub to: Target<'a>,
-    /// Whether the reference stands in an object inside of the node. Then `key` is a property of that object.
+    /// Whether the reference is not itself the value of the property of the node, or an item of the list that is the value. It stands in an object then, whose id it is or whose property `key` can be, or in a list inside of the list.
     pub is_inside: bool,
 }
 
@@ -249,13 +249,14 @@ impl Document {
                 if link != NONE
                     && let Some(id) = self.id_of(value)
                 {
-                    visit(link, id);
+                    visit(link | 1, id);
                 }
                 self.each_reference(self.children(value), false, 1, visit);
             }
-            ARRAY | GROWN => self
-                .children(value)
-                .for_each(|(_, item)| self.references_in(item, link, visit)),
+            ARRAY | GROWN => self.children(value).for_each(|(_, item)| {
+                let is_list = matches!(kind(self.pattern[item.slot as usize]), ARRAY | GROWN);
+                self.references_in(item, link | u32::from(is_list), visit)
+            }),
             _ => {}
         }
     }
