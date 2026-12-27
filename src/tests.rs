@@ -1003,6 +1003,20 @@ fn a_document_can_be_shared_between_threads() {
     is_send::<(Reader, Change, Undo, Hits, JsonPieces, ReadError, EditError)>();
 }
 
+#[test]
+fn a_link_says_whether_the_reference_is_deeper_than_the_property() {
+    let document = graph(&[
+        r#"{"spdxId":"a"}"#,
+        r#"{"type":"Bom","rootElement":["a"],"element":[["a"],{"spdxId":"a"}],"x":{"createdBy":"a"},"createdBy":"a"}"#,
+        r#"{"type":"Relationship","from":{"@id":"a"},"to":"a"}"#,
+    ]);
+    let node = document.get("a").unwrap();
+    let inside: Vec<_> = node.referrers().map(|link| link.is_inside).collect();
+    assert_eq!(inside, [false, true, true, true, false, true, false]);
+    let links = document.nodes().flat_map(|node| node.links());
+    assert!(links.map(|link| link.is_inside).eq(inside));
+}
+
 // Images.
 
 #[test]
