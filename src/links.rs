@@ -21,6 +21,8 @@ pub struct Link<'a> {
     pub from: Node<'a>,
     /// What the reference names.
     pub to: Target<'a>,
+    /// Whether the reference stands in an object inside of the node. Then `key` is a property of that object.
+    pub is_inside: bool,
 }
 
 /// The property that has a reference.
@@ -45,13 +47,13 @@ pub enum Target<'a> {
     Unknown(Text<'a>),
 }
 
-/// The code of a `LinkKey`: these two, or the code of the key and 2.
+/// The code of a `LinkKey`: these two, or the code of the key and 2. In `Plans::link_keys` it is doubled, and odd for `Link::is_inside`.
 const FROM: u32 = 0;
 const TO: u32 = 1;
 
 impl LinkKey {
     fn of(code: u32) -> LinkKey {
-        match code {
+        match code / 2 {
             FROM => LinkKey::From,
             TO => LinkKey::To,
             key => LinkKey::Property(Key(key - 2)),
@@ -99,12 +101,12 @@ pub struct Index {
 
 impl Plans {
     fn new(document: &Document) -> Plans {
-        let mut place_of = vec![NONE; document.keys.len() + 2];
+        let mut place_of = vec![NONE; (document.keys.len() + 2) * 2];
         let mut link_keys = Vec::new();
         let mut plan = |top: Spot, column: &dyn Fn(Spot) -> u32| {
             let mut references = Vec::new();
             let is_relationship = document.is_relationship(top);
-            document.each_reference(document.children(top), is_relationship, &mut |link, id| {
+            document.each_reference(document.children(top), is_relationship, 0, &mut |link, id| {
                 let place = &mut place_of[link as usize];
                 if *place == NONE {
                     *place = link_keys.len() as u32;
@@ -215,25 +217,26 @@ impl Document {
         self.index.get_or_init(|| Index::new(self).into())
     }
 
-    /// Visits the references in members of an object, with the code of the link key and the place of the id. Only the object of a node can be a relationship.
+    /// Visits the references in members of an object, with the doubled code of the link key and the place of the id. Only the object of a node can be a relationship, and `inside` is 1 for the others.
     fn each_reference(
         &self,
         members: Children<'_>,
         is_relationship: bool,
+        inside: u32,
         visit: &mut impl FnMut(u32, Spot),
     ) {
         for (key, value) in members {
             let link = match self.keys.name(key) {
-                "from" if is_relationship => FROM,
-                "to" if is_relationship => TO,
-                _ if self.keys.role(key) == Role::Reference => key + 2,
+                "from" if is_relationship => FROM * 2,
+                "to" if is_relationship => TO * 2,
+                _ if self.keys.role(key) == Role::Reference => (key + 2) * 2 + inside,
                 _ => NONE,
             };
             self.references_in(value, link, visit);
         }
     }
 
-    /// Visits the references in a value whose own link key has the code `link`, or NONE.
+    /// Visits the references in a value whose own link key has the doubled code `link`, or NONE.
     fn references_in(&self, value: Spot, link: u32, visit: &mut impl FnMut(u32, Spot)) {
         match kind(self.pattern[value.slot as usize]) {
             ID if link != NONE => visit(link, value),
@@ -243,7 +246,7 @@ impl Document {
                 {
                     visit(link, id);
                 }
-                self.each_reference(self.children(value), false, visit);
+                self.each_reference(self.children(value), false, 1, visit);
             }
             ARRAY | GROWN => self
                 .children(value)
@@ -284,11 +287,13 @@ impl Document {
             _ => &plans.groups[self.base.places.group(node as usize)],
         };
         plan.references.iter().filter_map(move |&[column, link]| {
-            let key = LinkKey::of(plans.link_keys[link as usize]);
+            let code = plans.link_keys[link as usize];
+            let key = LinkKey::of(code);
             only.is_none_or(|only| only == key).then(|| Link {
                 key,
                 from,
                 to: self.target(self.id_at(column, top.first, top.rows)),
+                is_inside: code % 2 == 1,
             })
         })
     }
@@ -347,10 +352,14 @@ impl Document {
                     None => self.make_referrers(u32::MAX),
                 };
             };
-            referrers.get(id).map(move |(from, link)| Link {
-                key: LinkKey::of(index.plans.link_keys[link as usize]),
-                from: Node::new(self, from),
-                to: Target::Node(to),
+            referrers.get(id).map(move |(from, link)| {
+                let code = index.plans.link_keys[link as usize];
+                Link {
+                    key: LinkKey::of(code),
+                    from: Node::new(self, from),
+                    to: Target::Node(to),
+                    is_inside: code % 2 == 1,
+                }
             })
         })
     }
