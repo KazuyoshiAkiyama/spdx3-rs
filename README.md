@@ -5,7 +5,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # spdx3-rs
 
-spdx3-rs is a Rust library that reads, searches, edits and writes SPDX 3 documents in JSON-LD. It also compiles to WebAssembly. It is at an early stage: it is not on crates.io, and its API can still change.
+spdx3-rs is a Rust library that reads, searches, edits and writes SPDX 3 documents in JSON-LD. It also compiles to WebAssembly. It is at an early stage, and its API can still change.
 
 ```rust,no_run
 use spdx3_rs::{Change, Document, WriteOptions, json_string};
